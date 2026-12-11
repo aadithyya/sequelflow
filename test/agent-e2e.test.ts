@@ -1,0 +1,326 @@
+import { afterEach, beforeAll, describe, expect, it } from 'vitest';
+import path from 'node:path';
+import { mkdir } from 'node:fs/promises';
+import { build } from 'esbuild';
+import { PGlite } from '@electric-sql/pglite';
+import { PGLiteSocketServer } from '@electric-sql/pglite-socket';
+import { AgentServer } from '../src/agent/agent-server';
+import { validateMethodResult } from '../src/protocol/agent';
+
+const seed = `
+  CREATE SCHEMA app;
+  CREATE TABLE app.users (
+    id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    name text NOT NULL,
+    email text UNIQUE
+  );
+  CREATE TABLE app.orders (
+    id serial PRIMARY KEY,
+    user_id integer NOT NULL REFERENCES app.users(id),
+    total numeric(12,2) NOT NULL
+  );
+  INSERT INTO app.users(name,email) VALUES ('Ada','ada@example.com'), ('Grace','grace@example.com');
+  INSERT INTO app.orders(user_id,total) VALUES (1,10.00),(2,20.00);
+`;
+
+interface Running {
+  server: AgentServer;
+  sourceServer: PGLiteSocketServer;
+  targetServer: PGLiteSocketServer;
+  sourceDb: PGlite;
+  targetDb: PGlite;
+  call: (method: string, params: unknown) => Promise<unknown>;
+  targetConfig: { host: string; port: number };
+}
+
+let running: Running | undefined;
+let workerPath: string;
+
+beforeAll(async () => {
+  const dir = path.join(process.cwd(), 'test', '.tmp');
+  await mkdir(dir, { recursive: true });
+  workerPath = path.join(dir, 'sandbox-worker.cjs');
+  await build({
+    entryPoints: [path.join(process.cwd(), 'src/agent/sandbox/sandbox-worker.ts')],
+    outfile: workerPath,
+    bundle: true,
+    platform: 'node',
+    format: 'cjs',
+    target: 'node20',
+    external: ['@electric-sql/pglite'],
+    logLevel: 'silent',
+  });
+});
+
+afterEach(async () => {
+  if (!running) return;
+  const current = running;
+  running = undefined;
+  await current.server.dispose();
+  await current.targetServer.stop();
+  await current.sourceServer.stop();
+  await current.sourceDb.close();
+  await current.targetDb.close();
+});
+
+async function start(): Promise<Running> {
+  const sourceDb = new PGlite();
+  const targetDb = new PGlite();
+  await sourceDb.waitReady;
+  await targetDb.waitReady;
+  await sourceDb.exec(seed);
+  await targetDb.exec(seed);
+  const sourceServer = new PGLiteSocketServer({ db: sourceDb, port: 0, host: '127.0.0.1' });
+  const targetServer = new PGLiteSocketServer({ db: targetDb, port: 0, host: '127.0.0.1' });
+  await sourceServer.start();
+  await targetServer.start();
+  const server = new AgentServer({ workerPath });
+  let counter = 0;
+  const call = async (method: string, params: unknown): Promise<unknown> => {
+    const response = await server.handle({ v: 1, id: `req_${++counter}`, method, params });
+    if (response.result !== undefined) {
+      const validation = validateMethodResult(method, response.result);
+      if (!validation.ok) {
+        throw new Error(
+          `${method} result did not match the protocol contract at ${
+            validation.path || '<root>'
+          }: ${validation.message}`,
+        );
+      }
+    }
+    return response.result;
+  };
+  const result: Running = {
+    server,
+    sourceServer,
+    targetServer,
+    sourceDb,
+    targetDb,
+    call,
+    targetConfig: splitAddress(targetServer.getServerConn()),
+  };
+  running = result;
+  return result;
+}
+
+function splitAddress(address: string): { host: string; port: number } {
+  const index = address.lastIndexOf(':');
+  return { host: address.slice(0, index), port: Number(address.slice(index + 1)) };
+}
+
+function config(address: { host: string; port: number }) {
+  return {
+    host: address.host,
+    port: address.port,
+    database: 'postgres',
+    user: 'postgres',
+    sslMode: 'disable',
+    applicationName: 'sequelflow-test',
+  };
+}
+
+describe('agent protocol against PostgreSQL wire protocol', () => {
+  it('opens a read-only source, runs a sandbox change, and promotes it', async () => {
+    const fx = await start();
+    const hello = (await fx.call('hello', { protocolVersion: 1 })) as {
+      features: {
+        sandbox: string;
+        dockerSandbox: boolean;
+        provider: {
+          kind: string;
+          engine: string;
+          serverVersion: string | null;
+          fidelity: { nativeServer: boolean };
+        };
+      };
+    };
+    expect(hello.features.sandbox).toBe('pglite-worker');
+    expect(hello.features.dockerSandbox).toBe(false);
+    expect(hello.features.provider).toMatchObject({
+      kind: 'pglite-worker',
+      engine: 'pglite',
+      serverVersion: null,
+      fidelity: { nativeServer: false },
+    });
+
+    const sourceConfig = splitAddress(fx.sourceServer.getServerConn());
+    const tested = (await fx.call('connection.test', {
+      config: config(sourceConfig),
+      password: '',
+    })) as { database: string; tlsStatus: string };
+    expect(tested.database).toBe('postgres');
+    expect(['disabled', 'enabled-verified', 'enabled-unverified', 'unknown']).toContain(
+      tested.tlsStatus,
+    );
+
+    const opened = (await fx.call('connection.open', {
+      connectionId: 'src',
+      purpose: 'source',
+      config: config(sourceConfig),
+      password: '',
+    })) as { readOnly: boolean; database: string };
+    expect(opened.readOnly).toBe(true);
+
+    const introspected = (await fx.call('schema.introspect', {
+      connectionId: 'src',
+    })) as { tables: Array<{ schema: string; name: string }>; fingerprint: string };
+    expect(introspected.fingerprint).toMatch(/^[a-f0-9]{64}$/);
+    expect(introspected.tables.map((table) => `${table.schema}.${table.name}`)).toEqual([
+      'app.orders',
+      'app.users',
+    ]);
+
+    const sandbox = (await fx.call('sandbox.create', {
+      sandboxId: 'sbx_1',
+      sourceConnectionId: 'src',
+      options: { dataMode: 'all', acknowledgeFullData: true },
+    })) as {
+      fingerprint: string;
+      schemaMatchesSource: boolean;
+      snapshot: { rowCount: number };
+      tables: Array<{ schema: string; name: string }>;
+      provider: {
+        kind: string;
+        serverVersion: string | null;
+        fidelity: { nativeServer: boolean };
+      };
+    };
+    expect(sandbox.schemaMatchesSource).toBe(true);
+    expect(sandbox.snapshot.rowCount).toBe(4);
+    expect(sandbox.provider.kind).toBe('pglite-worker');
+    expect(sandbox.provider.serverVersion).toMatch(/PostgreSQL/i);
+    expect(sandbox.provider.fidelity.nativeServer).toBe(false);
+    expect(sandbox.tables.map((table) => `${table.schema}.${table.name}`)).toEqual([
+      'app.orders',
+      'app.users',
+    ]);
+
+    const read = (await fx.call('sandbox.execute', {
+      sandboxId: 'sbx_1',
+      contextId: 'ctx',
+      sql: 'select id, name from app.users order by id',
+    })) as { rows: unknown[]; rowCount: number };
+    expect(read.rowCount).toBe(2);
+    expect(read.rows).toHaveLength(2);
+
+    await expect(
+      fx.call('sandbox.execute', {
+        sandboxId: 'sbx_1',
+        contextId: 'ctx',
+        sql: "update app.users set name = 'Augusta' where id = 1",
+      }),
+    ).rejects.toMatchObject({ code: 'EXPLICIT_RUN_REQUIRED' });
+
+    const update = (await fx.call('sandbox.execute', {
+      sandboxId: 'sbx_1',
+      contextId: 'ctx',
+      sql: "update app.users set name = 'Augusta' where id = 1",
+      explicitRun: true,
+    })) as { id: string; changes: unknown[]; changeSummary: { total: number } };
+    expect(update.changes).toHaveLength(1);
+    expect(update.changeSummary.total).toBe(1);
+
+    const refreshed = (await fx.call('sandbox.refresh', { sandboxId: 'sbx_1' })) as {
+      fingerprint: string;
+      tables: unknown[];
+    };
+    expect(refreshed.fingerprint).toMatch(/^[a-f0-9]{64}$/);
+    expect(refreshed.tables).toHaveLength(2);
+
+    await fx.call('connection.open', {
+      connectionId: 'tgt',
+      purpose: 'target',
+      config: config(fx.targetConfig),
+      password: '',
+    });
+    const plan = (await fx.call('promotion.plan', {
+      sandboxId: 'sbx_1',
+      targetConnectionId: 'tgt',
+      executionIds: [update.id],
+    })) as {
+      id: string;
+      eligible: boolean;
+      blockers: string[];
+      steps: Array<{ operation: string }>;
+    };
+    expect(plan.eligible).toBe(true);
+    expect(plan.blockers).toEqual([]);
+    expect(plan.steps.map((step) => step.operation)).toEqual(['UPDATE']);
+
+    const applied = (await fx.call('promotion.apply', {
+      sandboxId: 'sbx_1',
+      targetConnectionId: 'tgt',
+      planId: plan.id,
+    })) as { applied: { total: number } };
+    expect(applied.applied.total).toBe(1);
+    const targetRows = await fx.targetDb.query<{ name: string }>(
+      'select name from app.users where id = 1',
+    );
+    expect(targetRows.rows[0]?.name).toBe('Augusta');
+
+    await expect(
+      fx.call('promotion.apply', {
+        sandboxId: 'sbx_1',
+        targetConnectionId: 'tgt',
+        planId: plan.id,
+      }),
+    ).rejects.toMatchObject({ code: 'PLAN_NOT_FOUND' });
+
+    const cancelled = (await fx.call('cancel', { requestId: 'req_missing' })) as {
+      cancelled: boolean;
+    };
+    expect(cancelled.cancelled).toBe(false);
+
+    const reset = (await fx.call('sandbox.reset', { sandboxId: 'sbx_1' })) as {
+      sandboxId: string;
+      fingerprint: string;
+    };
+    expect(reset.sandboxId).toBe('sbx_1');
+    expect(reset.fingerprint).toMatch(/^[a-f0-9]{64}$/);
+
+    await expect(fx.call('sandbox.destroy', { sandboxId: 'sbx_1' })).resolves.toEqual({
+      destroyed: true,
+    });
+    await expect(fx.call('connection.close', { connectionId: 'src' })).resolves.toEqual({
+      closed: true,
+    });
+  }, 60_000);
+
+  it('blocks unsupported statements at the agent, not only in the UI', async () => {
+    const fx = await start();
+    const sourceConfig = splitAddress(fx.sourceServer.getServerConn());
+    await fx.call('connection.open', {
+      connectionId: 'src',
+      purpose: 'source',
+      config: config(sourceConfig),
+      password: '',
+    });
+    await fx.call('sandbox.create', {
+      sandboxId: 'sbx_1',
+      sourceConnectionId: 'src',
+      options: { dataMode: 'all', acknowledgeFullData: true },
+    });
+    await expect(
+      fx.call('sandbox.execute', {
+        sandboxId: 'sbx_1',
+        contextId: 'ctx',
+        sql: "copy app.users to program 'echo pwned'",
+        explicitRun: true,
+      }),
+    ).rejects.toMatchObject({ code: 'POLICY_BLOCKED' });
+    await expect(
+      fx.call('sandbox.execute', {
+        sandboxId: 'sbx_1',
+        contextId: 'ctx',
+        sql: 'drop table app.orders',
+        explicitRun: true,
+      }),
+    ).resolves.toBeTruthy();
+    const promotion = (await fx.call('sandbox.execute', {
+      sandboxId: 'sbx_1',
+      contextId: 'ctx',
+      sql: 'select 1',
+    })) as { rows: Array<{ '?column?': number }> };
+    expect(promotion.rows[0]?.['?column?']).toBe(1);
+  }, 60_000);
+});

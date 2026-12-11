@@ -1,0 +1,38 @@
+# Privacy
+
+SequelFlow is a local tool. It does not include analytics, telemetry, crash reporting, accounts, or a
+hosted service.
+
+## What is stored, and where
+
+| Data                                                             | Location                                  | Notes                                                                                           |
+| ---------------------------------------------------------------- | ----------------------------------------- | ----------------------------------------------------------------------------------------------- |
+| Connection metadata (host, port, database, user, TLS mode, role) | VS Code workspace state                   | Not secret; used to render profiles.                                                            |
+| Connection passwords                                             | VS Code `SecretStorage`                   | Encrypted by VS Code's secret storage backend. Never written to settings or logs by SequelFlow. |
+| Selected source/target profile IDs                               | VS Code workspace state                   | Convenience only.                                                                               |
+| Sandbox data (schema and copied rows)                            | In-memory inside the local agent / PGlite | Disposed when the sandbox or agent is closed.                                                   |
+| Promotion plans and captured changes                             | In-memory inside the local agent          | Bounded and discarded after apply, reset, destroy, or agent exit.                               |
+
+## Network activity
+
+- The extension talks to its local agent over the agent process's standard input/output.
+- The agent connects to the PostgreSQL servers **you configure**. It makes no other network requests.
+- The sandbox is embedded and does not listen on a network port.
+- The PGlite socket server is used only by the test suite, not by the shipped extension.
+
+## Logs and error reporting
+
+SequelFlow does not upload logs. Agent failure messages shown in VS Code are derived from local
+errors. The agent keeps a short stderr tail in memory for diagnostics; passwords are not written to
+stderr by SequelFlow.
+
+## Third parties
+
+The extension bundles or depends on open-source packages (`libpg-query`, `pg`, `@electric-sql/pglite`,
+`zod`). See their licenses in `node_modules`. No third party receives your data through SequelFlow.
+
+## Removing your data
+
+Remove a profile with **SequelFlow: Remove Connection Profile**; this deletes its metadata and its
+password from `SecretStorage`. Uninstalling the extension removes the extension; VS Code may retain
+workspace state until the workspace is cleared.

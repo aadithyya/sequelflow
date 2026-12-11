@@ -1,0 +1,246 @@
+# Status and verification
+
+Last verified: **2026-12-11**. Environment: macOS, Node.js 26.13.1, npm 11.20.0. No `psql`,
+`pg_isready`, `docker`, or `code` binary was available.
+
+This page separates what was actually executed from what was not. A green check means the command ran
+here and passed; it does not imply a marketplace-ready release.
+
+## Gate summary
+
+| Gate                            | Status              | Evidence                                                                                                                                                                                                                                                                                     |
+| ------------------------------- | ------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Strict TypeScript typecheck     | **PASS**            | `npx tsc --noEmit` — no errors                                                                                                                                                                                                                                                               |
+| ESLint                          | **PASS**            | `npm run lint` — no errors or warnings                                                                                                                                                                                                                                                       |
+| Prettier                        | **PASS**            | `npx prettier --check .` — clean                                                                                                                                                                                                                                                             |
+| Production build                | **PASS**            | `npm run build:prod` — `agent.js`, `extension.js`, `sandbox-worker.js`, `webview.js`, `webview.css`                                                                                                                                                                                          |
+| Unit/integration tests          | **PASS**            | `npx vitest run` — 15 files, 168 passed, 1 skipped (native PostgreSQL conformance)                                                                                                                                                                                                           |
+| Milestone 1 hardening tests     | **PASS**            | `test/hardening.test.ts` — 24 regression tests for the critical defects and capture limits                                                                                                                                                                                                   |
+| Response-contract tests         | **PASS**            | `test/agent-e2e.test.ts` and `test/response-contract.test.ts` — every exercised live result matches its per-method schema; malformed results reject with `INVALID_RESPONSE`; malformed requests reject with `INVALID_REQUEST` before the agent sees them                                     |
+| Typed protocol boundary         | **PASS**            | `test/protocol-types.test.ts` and `tsc --noEmit` — request/result schemas cover the same methods, results are typed per method, and controller casts are gone                                                                                                                                |
+| IPC bounds                      | **PASS**            | `test/ipc-lines.test.ts`, `test/ipc-robustness.test.ts`, and `test/ipc-response-limit.test.ts` — both ends cap a line at 16 MiB; a wide mutation is byte-bounded, and a genuine ~22 MB result at explicit ceilings becomes one small `MESSAGE_TOO_LARGE` reply while the agent keeps serving |
+| Snapshot type fidelity          | **PASS**            | `test/sandbox.test.ts` — enum, domain, and composite types recreated in dependency order, domain checks enforced, range types rejected before provisioning                                                                                                                                   |
+| Exact numeric capture           | **PASS**            | `test/value-fidelity.test.ts` and `test/promotion.test.ts` — `bigint`/`numeric` digits beyond 2^53 survive read, capture, plan, and apply; rounded captures cannot compare equal to exact values                                                                                             |
+| Exact numeric array capture     | **PASS**            | `test/promotion.test.ts` and `test/sandbox.test.ts` — `bigint[]`/`numeric[]` elements, domains over arrays, and snapshot seeding keep every digit; multidimensional arrays are blocked                                                                                                       |
+| Numeric fail-closed blockers    | **PASS**            | `test/promotion.test.ts` — multidimensional `bigint[]`/`numeric[]` values and JSON documents with an unrepresentable integer are blocked with explicit reasons                                                                                                                               |
+| Composite promotion fail-closed | **PASS**            | `test/hardening.test.ts` — a table with a composite column is ineligible with an explicit blocker                                                                                                                                                                                            |
+| Change-capture byte budget      | **PASS**            | `test/hardening.test.ts` and `test/ipc-response-limit.test.ts` — the trigger stops recording once `maxChangeBytes` is spent and marks the set truncated, so 20 x 1 MB is a bounded, non-promotable result instead of an over-cap reply                                                       |
+| Provider conformance            | **PASS**            | `test/provider-conformance.test.ts` — 12 checks through the PGlite worker and the session executor path, including exact numeric capture; native PostgreSQL run skipped without `SEQUELFLOW_NATIVE_PG_URL`                                                                                   |
+| Native preflight fail-closed    | **PASS**            | `test/native-provider.test.ts` — rejects a PGlite endpoint and a mismatched database, and aborts provisioning before snapshot DDL                                                                                                                                                            |
+| Production dependency audit     | **PASS**            | `npm audit --omit=dev` — 0 vulnerabilities                                                                                                                                                                                                                                                   |
+| VSIX packaging                  | **PASS**            | `npm run package` — 396 files, 8.26 MB                                                                                                                                                                                                                                                       |
+| Packaged runtime smoke test     | **PASS**            | `npm run verify:vsix` — packaged agent reports its provider descriptor, opens a source, creates a sandbox, rejects a genuine ~20 MB result with `MESSAGE_TOO_LARGE`, captures a write, plans, **applies a promotion to a second database**, and rejects a replay                             |
+| VS Code activation and webview  | **NOT TESTED**      | No VS Code binary or Extension Development Host available                                                                                                                                                                                                                                    |
+| Native PostgreSQL source/target | **NOT TESTED**      | No `psql`/server; `pg` path exercised only against the PGlite wire-protocol socket                                                                                                                                                                                                           |
+| Native sandbox conformance      | **NOT TESTED**      | Test is skipped unless `SEQUELFLOW_NATIVE_PG_URL` points at an empty `sequelflow_sandbox_*` database                                                                                                                                                                                         |
+| Docker sandbox                  | **NOT IMPLEMENTED** | `docker` unavailable and provider intentionally not built                                                                                                                                                                                                                                    |
+| CI native PostgreSQL job        | **NOT TESTED**      | Workflow added and YAML parses; no GitHub Actions runner or Docker here to execute it                                                                                                                                                                                                        |
+| Marketplace publish             | **NOT APPLICABLE**  | Pre-release; publisher must be confirmed                                                                                                                                                                                                                                                     |
+
+## Test breakdown
+
+| File                                | Tests | What it covers                                                                                                                                                                                                          |
+| ----------------------------------- | ----- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `test/parser.test.ts`               | 6     | PostgreSQL grammar adapter, statement ranges, parse failures                                                                                                                                                            |
+| `test/policy.test.ts`               | 55    | Recursive analysis, fail-closed rules, adversarial SQL                                                                                                                                                                  |
+| `test/sandbox.test.ts`              | 9     | Snapshot DDL and type ordering, consent, enum/domain/composite recreation, range rejection, provisioning, limits, change capture, exact `bigint`/`numeric` scalar and array seeding                                     |
+| `test/promotion.test.ts`            | 12    | Plan ordering, transactional apply, staleness, drift, blocked keys/cascades, exact numerics and arrays beyond 2^53, domain arrays, multidimensional blocking, JSON rounding guard                                       |
+| `test/hardening.test.ts`            | 24    | Trigger identity, fingerprint coverage, bounded snapshot, DB-side record and byte capture caps, trigger-level byte probe, plan integrity, sequences, unknown commit, composite promotion blocking                       |
+| `test/agent-e2e.test.ts`            | 2     | Full protocol over the PostgreSQL wire protocol, including agent-side policy blocking, provider descriptors, and every result contract                                                                                  |
+| `test/response-contract.test.ts`    | 13    | Client-side request/result validation: valid payloads resolve unchanged, malformed requests reject with `INVALID_REQUEST`, malformed results reject, unknown fields remain forward-compatible                           |
+| `test/protocol-types.test.ts`       | 3     | Per-method request/result typing: schema key parity, `MethodResult`/`MethodParams` inference, plan-result assignability                                                                                                 |
+| `test/ipc-robustness.test.ts`       | 6     | Client line cap and protocol failure, unknown/duplicate/malformed responses, timeout, mid-request exit, oversized outgoing request                                                                                      |
+| `test/ipc-lines.test.ts`            | 10    | Shared bounded line reader: chunk splitting, CRLF, multi-byte split, overflow and resume, `stop()`, and `encodeLine` size/serialization rules                                                                           |
+| `test/provider-conformance.test.ts` | 3     | Provider-agnostic conformance through the PGlite worker and session executor, including exact numeric scalar and array capture; 1 native run skipped                                                                    |
+| `test/value-fidelity.test.ts`       | 16    | Capture/observe type matrix, exact decimal and array canonicalization, aliases/domains/modifiers, domain-over-array resolution, array literal quoting, interval shapes, temporal shapes, JSON key order, driver binding |
+| `test/native-provider.test.ts`      | 5     | Native fidelity declaration and fail-closed preflight/provisioning against a non-native/mismatched endpoint                                                                                                             |
+| `test/manifest.test.ts`             | 3     | Command contribution/registration parity and entry-point wiring                                                                                                                                                         |
+| `test/ipc-response-limit.test.ts`   | 2     | Real agent process: a wide mutation is bounded at default limits, and a genuine ~22 MB result at explicit ceilings becomes one small `MESSAGE_TOO_LARGE` reply while the process keeps serving                          |
+
+## Packaging contents
+
+The VSIX contains `dist/` plus the runtime dependencies required by the externalized imports:
+`@electric-sql/pglite`, `libpg-query`, `pg`, and `pg`'s transitive dependencies. Zod is bundled into
+`extension.js` and `agent.js`, so its package is excluded from the VSIX. The production bundle has no
+source maps and no project tests; a few upstream `pg-types/test/*.js` files are included by the
+dependency, not by SequelFlow. The current artifact is `sequelflow-0.1.0.vsix` (8,656,187 bytes, 8.26 MB,
+SHA-256 `fadfa4a1b9bd211ea55e1079b1147e6eab4d68b6bb797ccba39f5933ace213a3`).
+
+`npm run verify:vsix` extracts the VSIX and drives the packaged `dist/agent.js` against two real
+PostgreSQL wire-protocol endpoints (PGlite socket servers). It asserts:
+
+- the agent answers `hello` and reports the sandbox feature and provider descriptor,
+- a source session opens read-only,
+- the sandbox provisions with a matching schema fingerprint, copied data, and a reported server version,
+- a read returns the expected row,
+- a write is captured as a row change,
+- a promotion plan is eligible and applies exactly one update to a second database,
+- the applied plan cannot be replayed,
+- a raw 16 MiB + 4 KiB request line is answered with `MESSAGE_TOO_LARGE` and the same process still
+  answers the next request,
+- a wide mutation at the default byte caps is truncated to a bounded result whose plan is blocked,
+- a genuine ~22 MB result at explicit ceilings (12 MiB rows + 12 MiB changes) is answered with one
+  small `MESSAGE_TOO_LARGE` reply, no written line exceeds 16 MiB, the sandbox mutation is still
+  observable, and the same process keeps serving,
+- the sandbox and agent shut down cleanly.
+
+## Milestone 1 evidence
+
+The detailed acceptance report is in [MILESTONE-1.md](MILESTONE-1.md). The verified fixes are:
+trigger detection by function identity, a versioned schema fingerprint covering triggers/rules/RLS/
+policies/relations/functions/types, a repeatable-read/read-only snapshot with cursor-bounded reads, a
+database-enforced change-capture cap, plan digest/expiry/target-identity binding with deterministic
+table locks, unknown-commit classification, and safe sequence blocking/advancement.
+
+## Milestone 2 evidence
+
+The detailed acceptance report is in [MILESTONE-2.md](MILESTONE-2.md). The sandbox is now behind a
+provider/session contract. The default PGlite worker reports its descriptor and fidelity in `hello`
+and `sandbox.create`. A provider-agnostic conformance suite passes through the PGlite worker and
+through the shared session executor path. An experimental native provider exists but is not wired
+into the agent; its preflight rejects a PGlite endpoint and a mismatched database. Native PostgreSQL
+execution and Docker remain unverified/not implemented.
+
+## Milestone 3 evidence
+
+The detailed acceptance report is in [MILESTONE-3.md](MILESTONE-3.md). Every successful agent method
+result is now declared as a Zod schema and validated by `AgentClient` before the controller or webview
+can use it. A malformed result rejects with `INVALID_RESPONSE`; unknown additive fields remain
+allowed. The live agent end-to-end test validates every exercised result against the contract, and a
+separate fixture test drives the real client line protocol to prove valid payloads resolve and
+malformed payloads reject.
+
+## Milestone 4 evidence
+
+The detailed acceptance report is in [MILESTONE-4.md](MILESTONE-4.md). The sandbox now recreates
+user-defined `enum`, `domain`, and composite types from catalog metadata before dependent tables,
+ordering them by inter-type dependencies. Domain defaults, `NOT NULL`, explicit collations, and check
+constraints are reproduced. Table columns carrying a user-defined type are schema-qualified so they
+resolve regardless of the sandbox `search_path`. A table that uses a range or multirange type is
+rejected before provisioning instead of failing later inside the sandbox. The canonical fingerprint is
+now `v: 4` and covers composite attributes, domain constraints, domain base namespaces, and column type
+namespaces.
+
+## Milestone 5 evidence
+
+The detailed acceptance report is in [MILESTONE-5.md](MILESTONE-5.md). The protocol now has one source of
+truth for method names: `MethodResult<M>` and `MethodParams<M>` are inferred from the declared schemas,
+and `methodSchemas` is checked against the result map with `satisfies`, so a method cannot gain a result
+contract without a request contract. `AgentClient.request`/`send` are overloaded: a known method and its
+params return that method's validated result type, while an unknown method keeps the explicit generic
+escape hatch the runtime validator already permits. The controller's `runAgentRequest` is generic over
+`MethodName`, so the previous `as` casts, local response interfaces, and redundant `promotionPlanSchema`
+parse are gone. A type-level test asserts key parity and inference.
+
+## Milestone 6 evidence
+
+The detailed acceptance report is in [MILESTONE-6.md](MILESTONE-6.md). CI now has a second job that starts
+a `postgres:16` service, creates a fresh empty `sequelflow_sandbox_conformance` database, and runs the
+provider conformance suite with `SEQUELFLOW_NATIVE_PG_URL`. `SEQUELFLOW_REQUIRE_NATIVE=1` makes the test
+fail at collection if the URL is missing, so the job cannot pass while silently skipping the native run.
+The workflow YAML parses and the guard was exercised locally (it exits non-zero without a URL); the job
+itself has **not** been executed on a GitHub Actions runner here.
+
+## Milestone 7 evidence
+
+The detailed acceptance report is in [MILESTONE-7.md](MILESTONE-7.md). The client now validates request
+params against the same per-method schemas the agent uses, **before** the process boundary. A malformed
+request rejects with `INVALID_REQUEST` and never spawns or writes to the agent; the error reports the
+method and failing path but never the params, which may contain a password. Unknown methods remain
+allowed because the agent owns the method table. Compile-time typing (Milestone 5) and runtime validation
+now agree.
+
+## Milestone 8 evidence
+
+The detailed acceptance report is in [MILESTONE-8.md](MILESTONE-8.md). The IPC channel is now bounded in
+both directions through one shared line reader. The client reads agent stdout with a byte-counting
+splitter and enforces the 16 MiB cap the agent applies to requests: an oversized agent line fails every
+pending request with `MESSAGE_TOO_LARGE`, kills the child, and leaves the client fail-closed instead of
+buffering without bound. An oversized outgoing request is rejected before the agent is started. The agent
+replaced `readline` with the same reader, so an oversized request line is discarded after one
+`MESSAGE_TOO_LARGE` reply and the agent keeps serving. The agent also refuses to write a response over
+the cap, answering `MESSAGE_TOO_LARGE` instead, and truncates an echoed request id to the protocol's
+200-byte maximum. Tests cover unknown/duplicate/malformed response lines, a request timeout, an agent
+exit mid-request, the reader's boundary cases, and the packaged agent rejecting a real 16 MiB + 4 KiB
+line.
+
+## Milestone 9 evidence
+
+The detailed acceptance report is in [MILESTONE-9.md](MILESTONE-9.md). Change capture no longer rounds
+`bigint`/`numeric`: the sandbox reads every scalar exact-numeric column again as text and replaces the
+driver-parsed number before `changedColumns` is computed, so a promoted value has the digits the sandbox
+stored. `canonicalValue` now resolves type aliases and modifiers, compares exact decimals as strings
+with exact exponent expansion, and normalizes interval text and node-postgres interval objects, so a
+correct target row is not reported stale. `BigInt` results and snapshot rows are serialized as decimal
+text instead of throwing. A table with a `bigint[]`/`numeric[]` column and a JSON document containing an
+integer beyond the safe range are blocked with explicit reasons. The provider conformance suite now
+includes an `exact-numeric` check, and the type matrix is exercised by unit and end-to-end promotion
+tests. Native PostgreSQL execution remains **NOT TESTED**.
+
+## Milestone 10 evidence
+
+The detailed acceptance report is in [MILESTONE-10.md](MILESTONE-10.md). `bigint[]`/`numeric[]` columns
+are no longer a promotion blocker: the sandbox re-reads each array with
+`jsonb_array_elements_text(...) WITH ORDINALITY` and replaces the parsed numbers with exact element
+text (keeping `NULL` elements and empty arrays). Array detection now follows domains to their resolved
+base, so a domain over `numeric[]` is captured exactly instead of slipping through as an unrepairable
+scalar. `bindValue` emits a quoted PostgreSQL array literal, which makes binding work for arrays and for
+domains the driver cannot infer, and the snapshot normalizer converts `BigInt` recursively. A
+multidimensional numeric array is blocked with an explicit reason because its element text cannot be
+bound back as a numeric. The conformance `exact-numeric` check and the promotion/value-fidelity tests
+cover the array path on PGlite. Native PostgreSQL execution remains **NOT TESTED**.
+
+## Milestone 11 evidence
+
+The detailed acceptance report is in [MILESTONE-11.md](MILESTONE-11.md). The Milestone 8 residual gap is
+closed at the real process boundary: `test/ipc-response-limit.test.ts` spawns the agent entry point,
+inserts 20 x 1 MB rows, and proves the resulting ~20,005,967-byte result is replaced with one small
+`MESSAGE_TOO_LARGE` reply. The test also asserts that no line the agent writes exceeds 16 MiB, that the
+sandbox mutation still took effect, that the process keeps serving, and that a second over-cap result is
+rejected the same way. `npm run verify:vsix` performs the same proof through the extracted production
+bundle (`oversize=ok`). The documentation now names the real trigger: change records are limited by
+record count, not bytes, so a wide mutation can exceed the IPC cap even at the default
+`maxResultBytes`. The agent still materializes the large result before rejecting it; that memory
+characteristic is documented as a residual gap.
+
+## Milestone 12 evidence
+
+The detailed acceptance report is in [MILESTONE-12.md](MILESTONE-12.md). Change capture is now bounded by
+bytes as well as record count, enforced by the trigger with a byte counter in
+`sequelflow_internal.change_set_state`. At the defaults (5 MiB rows, 5 MiB changes) a 20 x 1 MB insert
+returns a bounded result marked truncated, its change set is blocked from promotion, and no over-cap
+line is written. Rows and changes are still capped independently, so a caller that raises both to the
+protocol ceiling can exceed 16 MiB; that case remains handled by the proven IPC backstop. A
+trigger-level probe asserts the trigger itself stops recording and marks the set, and the byte-check
+removal is caught by that test. The assembly-side byte guard is redundant defence in depth and is not
+independently observable while the trigger is correct.
+
+## What remains before a real release
+
+1. Run the extension in a VS Code Extension Development Host and exercise every command, the webview,
+   diagnostics, `SecretStorage`, and the agent child process lifecycle.
+2. Run the `pg` source/target paths against a native PostgreSQL server, including TLS modes and
+   authentication, and re-run the end-to-end promotion test there.
+3. Verify concurrent sequence behavior against a native server (including whether a sequence table lock
+   blocks `nextval()`); until then, run promotions while application writers are quiescent.
+4. Decide whether to implement a Docker sandbox provider (and add it to the feature handshake) or
+   remove the Docker claim from the product roadmap.
+5. Run the native sandbox conformance suite with `SEQUELFLOW_NATIVE_PG_URL` against a dedicated
+   `sequelflow_sandbox_*` database on PostgreSQL 14–18 before exposing a native provider in the UI.
+6. Confirm the Marketplace publisher ID and add an icon.
+7. Run `.github/workflows/ci.yml` on a real GitHub Actions runner, then extend the native job to a
+   PostgreSQL 14–18 matrix and add the source/target promotion flow there.
+8. Extend type support only if real-world schemas need it: range/multirange and extension-owned base
+   types are still not recreated, composite values are not promotable, and `bigint[]`/`numeric[]` values are blocked only when they are multidimensional.
+
+## Honest bottom line
+
+The code builds, typechecks, lints, and passes its test suite, and the packaged extension's agent runs
+end-to-end against a PostgreSQL-compatible endpoint, including a promotion into a second database. The
+sandbox is now provider-abstracted and declares its fidelity, but the default engine is still embedded
+PGlite, and native PostgreSQL sandbox execution has not been run here. Change capture now preserves
+`bigint`/`numeric` digits beyond 2^53, but that path was proven on PGlite, not a native server. The
+16 MiB response backstop is now proven on both the built and packaged agent, and change capture is
+byte-bounded in the sandbox trigger, but the user-visible VS Code experience and behavior against a
+native PostgreSQL server are **unverified here**.
+Treat 0.1.0 as a technically complete, tested-core pre-release, not a production migration tool.

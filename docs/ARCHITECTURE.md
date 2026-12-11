@@ -1,0 +1,166 @@
+# Architecture
+
+SequelFlow is split into an extension host UI, a local agent process, and an embedded sandbox. The
+split exists so that database credentials and SQL execution never live in the webview, and so that a
+runaway sandbox query can be terminated without taking down the editor.
+
+## Process and module map
+
+```
+VS Code extension host (Node)
+  src/extension/extension.ts        activation, command registration, lifecycle
+  src/extension/controller.ts       workflow orchestration, diagnostics, webview state
+  src/extension/agent-client.ts     spawns the agent, NDJSON request/response, timeouts
+  src/extension/profile-store.ts    profile metadata + SecretStorage passwords
+  src/webview/main.ts               webview UI (no Node access)
+  src/protocol/webview.ts           webview <-> extension message schema
+  src/core/sql/parser.ts            libpg-query adapter (PostgreSQL 18 grammar, WASM)
+  src/core/policy/analyze.ts        fail-closed policy engine
+
+Local agent child process (Node, ELECTRON_RUN_AS_NODE)
+  src/agent/main.ts                 stdin/stdout NDJSON loop
+  src/agent/agent-server.ts         method dispatch, sandbox/plan registries
+  src/agent/connections.ts          source/target sessions (pg), source is read-only
+  src/agent/postgres/*              executor abstraction, pg + PGlite executors, introspection
+  src/agent/sandbox/snapshot.ts     schema/data snapshot generation
+  src/agent/sandbox/provider.ts     provider/session contract, default PGlite worker provider
+  src/agent/sandbox/session-provider.ts  shared session provider over any SqlExecutor
+  src/agent/sandbox/native-provider.ts   experimental native PostgreSQL provider + preflight
+  src/agent/sandbox/conformance.ts  provider-agnostic conformance harness
+  src/agent/postgres/column-types.ts         declared type -> concrete base (capture decisions)
+  src/agent/sandbox/sandbox-worker-client.ts  worker lifecycle, timeout, cancellation
+  src/agent/promotion/plan.ts       eligibility, ordering, SQL step generation
+  src/agent/promotion/apply.ts      transactional, re-verified apply
+  src/protocol/agent.ts             versioned Zod IPC schemas, provider descriptor
+  src/protocol/lines.ts             bounded line reader + bounded message encoder
+
+Sandbox worker thread
+  src/agent/sandbox/sandbox-worker.ts        PGlite lifecycle + execution
+  src/agent/sandbox/sandbox-database.ts      snapshot install, exact change capture, limits
+  src/agent/sandbox/worker-protocol.ts       parent <-> worker message schema
+```
+
+## Protocol
+
+The extension host and agent speak newline-delimited JSON over the agent process's stdin/stdout.
+Every request is `{ v: 1, id, method, params }`; every response is `{ v: 1, id, type: 'response',
+ok, result | error }`. `src/protocol/agent.ts` defines Zod schemas for the envelope, each method's
+params, and each method's successful result. The agent validates the envelope and params; the
+extension client validates the envelope and then the result against the method contract before
+resolving it. A mismatched result rejects with `INVALID_RESPONSE` instead of being cast and rendered by
+the webview. Result schemas accept unknown extra fields, except the strict provider descriptor, so an
+additive agent change stays forward-compatible. A 16 MiB cap is enforced on every line at **both** ends
+by a shared `BoundedLineReader` (`src/protocol/lines.ts`): an oversized line is dropped after one
+overflow error instead of being buffered, the client treats an oversized agent line as a protocol
+violation and stops the agent, and the agent refuses to write a response over the cap.
+
+The same schema map types the TypeScript boundary. `MethodName` is `keyof` the result map,
+`MethodResult<M>` and `MethodParams<M>` are inferred from the schemas, and `methodSchemas` is declared
+with `satisfies Record<MethodName, z.ZodTypeAny>` so a method cannot have a request contract without a
+result contract (or the reverse). `AgentClient.request` and `send` are overloaded: a known method and its
+params produce that method's validated result type, and an untyped overload remains for unknown methods.
+The controller's request wrapper is generic over `MethodName`, so no call site casts a result.
+
+At runtime the client also validates outgoing params with `validateMethodParams` before writing to the
+agent, rejecting a mismatch with `INVALID_REQUEST` without echoing param values. The agent still
+re-validates every request; client validation is an early, local failure, not the authority.
+
+Methods (protocol v1):
+
+| Method                                                  | Purpose                                                       |
+| ------------------------------------------------------- | ------------------------------------------------------------- |
+| `hello`                                                 | Version/feature handshake                                     |
+| `connection.test`                                       | Validate a profile                                            |
+| `connection.open` / `connection.close`                  | Open a source or target session                               |
+| `schema.introspect`                                     | Return tables, constraints, indexes, sequences, fingerprint   |
+| `sandbox.create`                                        | Snapshot the source and provision a sandbox                   |
+| `sandbox.execute`                                       | Analyze, policy-check, execute one statement, capture changes |
+| `sandbox.refresh` / `sandbox.reset` / `sandbox.destroy` | Sandbox lifecycle                                             |
+| `promotion.plan`                                        | Build and store a plan from selected executions               |
+| `promotion.apply`                                       | Apply a stored plan by ID                                     |
+| `cancel`                                                | Cancel the in-flight sandbox execution                        |
+| `shutdown`                                              | Dispose sessions and sandboxes                                |
+
+The worker uses a second, private message protocol over `worker_threads`; it is not exposed to the
+extension host.
+
+## Sandbox providers
+
+The agent creates sandboxes through `SandboxProvider`, not through the worker client directly.
+
+- `PgliteSandboxProvider` is the default. It provisions one PGlite instance in a worker thread and
+  wraps `SandboxWorkerClient`.
+- `SessionSandboxProvider` provisions `SandboxDatabase` over any `SqlExecutor`. It exists so the
+  embedded engine and an experimental native engine share the same snapshot, capture, and limit code.
+- `NativeSandboxProvider` is **not wired into `AgentServer`**. It connects with `PgExecutor` and fails
+  closed unless the database is empty, named with the `sequelflow_sandbox_` prefix, writable, not a
+  PGlite endpoint, and grants `CREATE` on the database and `public`.
+
+`hello` and `sandbox.create` include a descriptor that declares the engine, reported server version,
+isolation model, and fidelity (`nativeServer`, timeout enforcement, catalog parity, wire protocol, and
+known gaps). The descriptor has a protocol schema and is validated as part of the `hello` response
+contract; it is informational and does not grant privileges. `src/agent/sandbox/conformance.ts` runs the
+same twelve checks through any provider, including exact `bigint`/`numeric` scalar and array capture.
+
+## Data flow
+
+### Sandbox creation
+
+1. The agent opens the source connection and forces `default_transaction_read_only = on`.
+1. `introspectSchema` reads catalogs and computes a versioned (`v: 4`) schema fingerprint covering
+   tables, columns, constraints, indexes, triggers (by function identity), rules, RLS policies,
+   relations, sequences, functions, user-defined types (enum labels, domain base/constraints, composite
+   attributes), extensions, and other safety-relevant objects.
+1. `buildSnapshot` reads schema, rows, and sequence state in one `REPEATABLE READ, READ ONLY`
+   transaction. Data is streamed with a cursor in batches under row, total-byte, per-row-byte, and
+   duration limits. The artifact records those limits and its consistency mode.
+1. It emits ordered DDL (`preDataSql`), bounded `INSERT`s (`data`), post-data DDL (`postDataSql`), and
+   sequence resets. `preDataSql` creates user-defined enum/domain/composite types in dependency order
+   before tables; range and multirange types are rejected before provisioning.
+1. The provider starts a PGlite instance (default) or a session executor, applies the DDL/data,
+   installs audit triggers, and reports the resulting fingerprint and server version. The extension
+   compares the fingerprint with the source fingerprint.
+
+### Statement execution
+
+1. The extension sends exactly one statement. The agent re-parses and re-applies policy; the UI
+   decision is never trusted on its own.
+1. Reads execute in a transaction with a result cursor and row/byte caps.
+1. Writes require `explicitRun: true`. The worker runs the statement inside a transaction, reads the
+   audit-trigger change log, and returns row changes plus warnings. The record-count and byte caps are
+   enforced inside the trigger, which stops recording and marks the set truncated; a truncated set is
+   flagged and cannot be promoted. A redundant assembly-side budget bounds what the agent retains.
+1. Captured executions are retained in agent memory up to 100 executions / 50,000 changes. A change set
+   that was truncated by either cap is returned but not retained for promotion.
+
+### Promotion
+
+1. `promotion.plan` validates every selected execution, checks source/target fingerprint equality,
+   rejects key/foreign-key-column changes, cascading deletes, RLS, rules, triggers, duplicate row
+   changes, unsafe sequences, and unsupported shapes. It produces an ordered set of
+   `DELETE` → `UPDATE` → `INSERT` steps, computes a digest, sets a 15-minute expiry, binds the plan to
+   the target endpoint identity, and stores the plan in the agent.
+1. `promotion.apply` accepts only `planId`. It verifies the digest, expiry, target identity, and
+   fingerprints, locks every affected table in deterministic order, and re-introspects the target.
+   Inside one target transaction it applies steps with parameter binding, verifies affected-row counts
+   and before-images, re-checks triggers/rules/RLS per table, advances owned sequences, re-introspects
+   before commit, and commits. Any error rolls back.
+1. A connection-level failure during `COMMIT` becomes `COMMIT_OUTCOME_UNKNOWN`; the plan is retained
+   but cannot be replayed. Otherwise the plan is marked applied and removed. Plans are single-use.
+
+## Key design decisions
+
+- **Real parser, not a tokenizer.** Policy decisions depend on the actual PostgreSQL AST, including
+  nested CTEs and expressions. The AST walk is bounded; exceeding the bound blocks the statement.
+- **Fail closed.** Unknown statement families, unknown functions, and unknown operators block. A
+  missing rule is treated as unsafe.
+- **Sandbox in a worker thread.** PGlite is synchronous-ish WASM; a worker lets the agent terminate a
+  query that exceeds its deadline. Timeouts are enforced by worker termination, not by PostgreSQL.
+- **Agent-side plan storage.** The webview never sends target SQL. It can only reference a plan the
+  agent built and reviewed.
+- **Separate credentials.** Source and target are distinct profiles with distinct purposes; a source
+  session cannot be used as a promotion target.
+- **Provider-abstracted sandbox.** The agent depends on a provider/session contract. PGlite remains
+  the default because it makes the full flow testable without Docker or a server; a native provider is
+  experimental and fail-closed until it passes conformance against a real server. Docker is a future
+  addition, not a hidden fallback.

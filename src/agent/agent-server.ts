@@ -1,0 +1,556 @@
+import { z } from 'zod';
+import type { ChangeRecord, SandboxExecutionResult } from '../core/changes/types';
+import type { SnapshotArtifact } from './sandbox/snapshot';
+import { buildSnapshot } from './sandbox/snapshot';
+import type { SandboxLimits } from './sandbox/sandbox-database';
+import {
+  AGENT_PROTOCOL_VERSION,
+  AgentError,
+  methodSchemas,
+  requestEnvelopeSchema,
+  type MethodParams,
+  type MethodName,
+} from '../protocol/agent';
+import { introspectSchema } from './postgres/introspect';
+import { analyzeSql } from '../core/policy/analyze';
+import { PostgresSqlParser } from '../core/sql/parser';
+import { ConnectionManager, connectionIdentity } from './connections';
+import { SandboxWorkerError } from './sandbox/sandbox-worker-client';
+import type { SandboxProvider, SandboxSession } from './sandbox/provider';
+import { PgliteSandboxProvider, SandboxProviderError } from './sandbox/provider';
+import { buildPromotionPlan } from './promotion/plan';
+import { applyPromotion, PromotionError } from './promotion/apply';
+import type { PromotionPlan } from './promotion/types';
+
+const AGENT_VERSION = '0.1.0';
+const MAX_STORED_EXECUTIONS = 100;
+const MAX_STORED_CHANGES = 50_000;
+
+interface StoredExecution {
+  readonly id: string;
+  readonly changeSetId: string;
+  readonly changes: readonly ChangeRecord[];
+  readonly executionPromotable: boolean;
+  readonly truncated: boolean;
+  readonly schemaChanged: boolean;
+  readonly createdAt: string;
+}
+
+interface SandboxRecord {
+  readonly artifact: SnapshotArtifact;
+  readonly provider: SandboxProvider;
+  readonly session: SandboxSession;
+  readonly createdAt: string;
+  readonly limits?: Partial<SandboxLimits>;
+  readonly executions: Map<string, StoredExecution>;
+  storedChanges: number;
+}
+
+interface StoredPlan {
+  readonly plan: PromotionPlan;
+  readonly sandboxId: string;
+  readonly targetConnectionId: string;
+  readonly executionIds: readonly string[];
+}
+
+export interface AgentServerOptions {
+  readonly workerPath: string;
+}
+
+export interface AgentResponse {
+  readonly result?: unknown;
+  readonly shutdown?: boolean;
+}
+
+export class AgentServer {
+  private readonly connections = new ConnectionManager();
+  private readonly sandboxes = new Map<string, SandboxRecord>();
+  private readonly plans = new Map<string, StoredPlan>();
+  private readonly appliedPlans = new Set<string>();
+  private readonly uncertainPlans = new Set<string>();
+  private readonly activeRequests = new Map<string, string>();
+  private readonly parser = new PostgresSqlParser();
+
+  constructor(private readonly options: AgentServerOptions) {}
+
+  async handle(raw: unknown): Promise<AgentResponse> {
+    const envelope = requestEnvelopeSchema.safeParse(raw);
+    if (!envelope.success) {
+      throw new AgentError('INVALID_ENVELOPE', 'The agent request envelope is not valid.', {
+        issues: envelope.error.issues.map((issue) => ({
+          path: issue.path.join('.'),
+          message: issue.message,
+        })),
+      });
+    }
+    const { id, method, params } = envelope.data;
+    const schema = methodSchemas[method as MethodName];
+    if (!schema) {
+      throw new AgentError('UNKNOWN_METHOD', `Unknown agent method: ${method}`);
+    }
+    const parsed = schema.safeParse(params);
+    if (!parsed.success) {
+      throw new AgentError('INVALID_REQUEST', `Invalid parameters for ${method}.`, {
+        issues: parsed.error.issues.map((issue) => ({
+          path: issue.path.join('.'),
+          message: issue.message,
+        })),
+      });
+    }
+    return this.dispatch(method as MethodName, parsed.data, id);
+  }
+
+  private async dispatch<M extends MethodName>(
+    method: M,
+    params: MethodParams<M>,
+    requestId: string,
+  ): Promise<AgentResponse> {
+    switch (method) {
+      case 'hello': {
+        const p = params as MethodParams<'hello'>;
+        if (p.protocolVersion !== AGENT_PROTOCOL_VERSION) {
+          throw new AgentError(
+            'PROTOCOL_MISMATCH',
+            `This extension speaks protocol ${p.protocolVersion}, but the agent speaks ${AGENT_PROTOCOL_VERSION}. Update the extension and retry.`,
+          );
+        }
+        const descriptor = this.sandboxProvider().describe();
+        return {
+          result: {
+            protocolVersion: AGENT_PROTOCOL_VERSION,
+            agentVersion: AGENT_VERSION,
+            nodeVersion: process.version,
+            features: {
+              sandbox: descriptor.kind,
+              dockerSandbox: false,
+              promotion: ['INSERT', 'UPDATE', 'DELETE'],
+              provider: descriptor,
+            },
+          },
+        };
+      }
+      case 'connection.test': {
+        const p = params as MethodParams<'connection.test'>;
+        return { result: await this.connections.test(p.config, p.password) };
+      }
+      case 'connection.open': {
+        const p = params as MethodParams<'connection.open'>;
+        return {
+          result: await this.connections.open(p.connectionId, p.purpose, p.config, p.password),
+        };
+      }
+      case 'connection.close': {
+        const p = params as MethodParams<'connection.close'>;
+        await this.connections.close(p.connectionId);
+        return { result: { closed: true } };
+      }
+      case 'schema.introspect': {
+        const p = params as MethodParams<'schema.introspect'>;
+        const connection = this.connections.get(p.connectionId);
+        return { result: await introspectSchema(connection.executor) };
+      }
+      case 'sandbox.create': {
+        const p = params as MethodParams<'sandbox.create'>;
+        return { result: await this.createSandbox(p) };
+      }
+      case 'sandbox.execute': {
+        const p = params as MethodParams<'sandbox.execute'>;
+        return { result: await this.executeInSandbox(p, requestId) };
+      }
+      case 'sandbox.refresh': {
+        const p = params as MethodParams<'sandbox.refresh'>;
+        const sandbox = this.requireSandbox(p.sandboxId);
+        const result = await sandbox.session.refresh();
+        return { result };
+      }
+      case 'sandbox.reset': {
+        const p = params as MethodParams<'sandbox.reset'>;
+        return { result: await this.resetSandbox(p.sandboxId) };
+      }
+      case 'sandbox.destroy': {
+        const p = params as MethodParams<'sandbox.destroy'>;
+        await this.destroySandbox(p.sandboxId);
+        return { result: { destroyed: true } };
+      }
+      case 'promotion.plan': {
+        const p = params as MethodParams<'promotion.plan'>;
+        return { result: await this.planPromotion(p) };
+      }
+      case 'promotion.apply': {
+        const p = params as MethodParams<'promotion.apply'>;
+        return { result: await this.applyStoredPlan(p) };
+      }
+      case 'cancel': {
+        const p = params as MethodParams<'cancel'>;
+        return { result: await this.cancelRequest(p.requestId) };
+      }
+      case 'shutdown': {
+        await this.dispose();
+        return { result: { shutdown: true }, shutdown: true };
+      }
+      default: {
+        throw new AgentError('UNKNOWN_METHOD', `Unknown agent method: ${String(method)}`);
+      }
+    }
+  }
+
+  private async createSandbox(p: MethodParams<'sandbox.create'>): Promise<unknown> {
+    if (this.sandboxes.has(p.sandboxId)) {
+      throw new AgentError('SANDBOX_EXISTS', 'That sandbox already exists.');
+    }
+    const source = this.connections.requirePurpose(p.sourceConnectionId, 'source');
+    let artifact: SnapshotArtifact;
+    try {
+      artifact = await buildSnapshot(
+        source.executor,
+        {
+          dataMode: p.options.dataMode,
+          tables: p.options.tables,
+          acknowledgeFullData: p.options.acknowledgeFullData,
+          maxRows: p.options.maxRows,
+          maxBytes: p.options.maxBytes,
+        },
+        {
+          database: source.config.database,
+          version: source.serverVersion,
+        },
+      );
+    } catch (error) {
+      throw new AgentError('SNAPSHOT_FAILED', errorMessage(error));
+    }
+    const provider = this.sandboxProvider();
+    let session: SandboxSession | undefined;
+    try {
+      session = await provider.provision(artifact, p.limits);
+      const record: SandboxRecord = {
+        artifact,
+        provider,
+        session,
+        createdAt: new Date().toISOString(),
+        limits: p.limits,
+        executions: new Map(),
+        storedChanges: 0,
+      };
+      this.sandboxes.set(p.sandboxId, record);
+      return {
+        sandboxId: p.sandboxId,
+        fingerprint: session.fingerprint,
+        schemaMatchesSource: session.schemaMatchesSource,
+        warnings: session.warnings,
+        tables: session.tables,
+        provider: session.descriptor,
+        source: {
+          database: artifact.source.database,
+          version: artifact.source.version,
+          fingerprint: artifact.source.fingerprint,
+        },
+        snapshot: {
+          id: artifact.id,
+          capturedAt: artifact.capturedAt,
+          dataMode: artifact.dataMode,
+          rowCount: artifact.rowCount,
+        },
+        includedDataTables: artifact.includedDataTables,
+      };
+    } catch (error) {
+      await session?.close();
+      throw mapError(error);
+    }
+  }
+
+  private async executeInSandbox(
+    p: MethodParams<'sandbox.execute'>,
+    requestId: string,
+  ): Promise<SandboxExecutionResult> {
+    const sandbox = this.requireSandbox(p.sandboxId);
+    this.activeRequests.set(requestId, p.sandboxId);
+    try {
+      const analysis = await analyzeSql(this.parser, p.sql);
+      if (!analysis.execution.eligible) {
+        throw new AgentError(
+          'POLICY_BLOCKED',
+          analysis.execution.reason || 'The SQL policy blocks this statement.',
+          analysis.statements.flatMap((statement) => statement.policy.sandboxBlockers),
+        );
+      }
+      if (analysis.statements.length !== 1) {
+        throw new AgentError(
+          'MULTIPLE_STATEMENTS',
+          'Run exactly one statement at a time in the sandbox so each change set can be reviewed.',
+        );
+      }
+      const statement = analysis.statements[0];
+      if (!statement) {
+        throw new AgentError('NO_STATEMENT', 'There is no statement to execute.');
+      }
+      const policy = statement.policy;
+      const readOnly = policy.category === 'read';
+      if (!readOnly && p.explicitRun !== true) {
+        throw new AgentError(
+          'EXPLICIT_RUN_REQUIRED',
+          'Writes require an explicit Run in Sandbox confirmation.',
+        );
+      }
+      const schemaMutation =
+        policy.category === 'schema-mutation' ||
+        (policy.category === 'destructive' &&
+          !['InsertStmt', 'UpdateStmt', 'DeleteStmt'].includes(statement.nodeType));
+
+      const result = await sandbox.session.execute({
+        contextId: p.contextId,
+        sql: p.sql,
+        params: p.params ?? [],
+        statementType: statement.nodeType,
+        readOnly,
+        schemaMutation,
+        limits: p.limits,
+      });
+
+      if (result.changes.length > 0) {
+        const retained = this.rememberExecution(sandbox, result, policy.allowedForPromotion);
+        if (!retained) {
+          return {
+            ...result,
+            warnings: [
+              ...result.warnings,
+              'This change set was too large to retain for promotion. Promote smaller batches.',
+            ],
+          };
+        }
+      }
+      return result;
+    } finally {
+      this.activeRequests.delete(requestId);
+    }
+  }
+
+  private rememberExecution(
+    sandbox: SandboxRecord,
+    result: SandboxExecutionResult,
+    executionPromotable: boolean,
+  ): boolean {
+    while (
+      sandbox.executions.size >= MAX_STORED_EXECUTIONS ||
+      sandbox.storedChanges + result.changes.length > MAX_STORED_CHANGES
+    ) {
+      const oldest = sandbox.executions.keys().next().value as string | undefined;
+      if (!oldest) break;
+      const removed = sandbox.executions.get(oldest);
+      sandbox.executions.delete(oldest);
+      sandbox.storedChanges -= removed?.changes.length ?? 0;
+    }
+    if (sandbox.storedChanges + result.changes.length > MAX_STORED_CHANGES) return false;
+    sandbox.executions.set(result.id, {
+      id: result.id,
+      changeSetId: result.changeSetId ?? '',
+      changes: result.changes,
+      executionPromotable,
+      truncated: result.changesTruncated,
+      schemaChanged: result.schemaChanged,
+      createdAt: new Date().toISOString(),
+    });
+    sandbox.storedChanges += result.changes.length;
+    return true;
+  }
+
+  private async resetSandbox(sandboxId: string): Promise<unknown> {
+    const existing = this.requireSandbox(sandboxId);
+    await existing.session.close();
+    this.sandboxes.delete(sandboxId);
+    for (const [planId, plan] of this.plans) {
+      if (plan.sandboxId === sandboxId) this.plans.delete(planId);
+    }
+    let session: SandboxSession | undefined;
+    try {
+      session = await existing.provider.provision(existing.artifact, existing.limits);
+      this.sandboxes.set(sandboxId, {
+        artifact: existing.artifact,
+        provider: existing.provider,
+        session,
+        createdAt: new Date().toISOString(),
+        limits: existing.limits,
+        executions: new Map(),
+        storedChanges: 0,
+      });
+      return {
+        sandboxId,
+        fingerprint: session.fingerprint,
+        schemaMatchesSource: session.schemaMatchesSource,
+        warnings: session.warnings,
+        tables: session.tables,
+        provider: session.descriptor,
+      };
+    } catch (error) {
+      await session?.close();
+      throw mapError(error);
+    }
+  }
+
+  private async destroySandbox(sandboxId: string): Promise<void> {
+    const sandbox = this.sandboxes.get(sandboxId);
+    if (!sandbox) return;
+    this.sandboxes.delete(sandboxId);
+    for (const [planId, plan] of this.plans) {
+      if (plan.sandboxId === sandboxId) this.plans.delete(planId);
+    }
+    await sandbox.session.close();
+  }
+
+  private async planPromotion(p: MethodParams<'promotion.plan'>): Promise<PromotionPlan> {
+    const sandbox = this.requireSandbox(p.sandboxId);
+    const target = this.connections.requirePurpose(p.targetConnectionId, 'target');
+    const targetSchema = await introspectSchema(target.executor);
+    const executions: StoredExecution[] = [];
+    for (const executionId of p.executionIds) {
+      const stored = sandbox.executions.get(executionId);
+      if (!stored) {
+        throw new AgentError(
+          'EXECUTION_NOT_FOUND',
+          'One of the selected sandbox executions is no longer available. Run the change again or recreate the sandbox.',
+        );
+      }
+      executions.push(stored);
+    }
+    const plan = buildPromotionPlan({
+      sandboxId: p.sandboxId,
+      sourceFingerprint: sandbox.artifact.source.fingerprint,
+      targetFingerprint: targetSchema.fingerprint,
+      targetIdentity: connectionIdentity(target),
+      tables: targetSchema.tables,
+      sequences: targetSchema.sequences,
+      userTypes: targetSchema.userTypes,
+      changes: executions.flatMap((execution) => execution.changes),
+      changeSetTruncated: executions.some((execution) => execution.truncated),
+      schemaChanged: executions.some((execution) => execution.schemaChanged),
+      executionPromotable: executions.every((execution) => execution.executionPromotable),
+    });
+    this.plans.set(plan.id, {
+      plan,
+      sandboxId: p.sandboxId,
+      targetConnectionId: p.targetConnectionId,
+      executionIds: p.executionIds,
+    });
+    return plan;
+  }
+
+  private async applyStoredPlan(p: MethodParams<'promotion.apply'>): Promise<unknown> {
+    const stored = this.plans.get(p.planId);
+    if (!stored || stored.sandboxId !== p.sandboxId) {
+      throw new AgentError(
+        'PLAN_NOT_FOUND',
+        'That promotion plan is not available. Generate a fresh review before applying.',
+      );
+    }
+    if (stored.targetConnectionId !== p.targetConnectionId) {
+      throw new AgentError(
+        'PLAN_TARGET_MISMATCH',
+        'This plan was reviewed for a different target connection.',
+      );
+    }
+    if (this.appliedPlans.has(p.planId)) {
+      throw new AgentError('PLAN_ALREADY_APPLIED', 'This promotion plan has already been applied.');
+    }
+    if (this.uncertainPlans.has(p.planId)) {
+      throw new AgentError(
+        'COMMIT_OUTCOME_UNKNOWN',
+        'The previous commit for this plan had an unknown outcome. Reconnect, inspect the target, and generate a new review; do not retry this plan.',
+      );
+    }
+    const sandbox = this.requireSandbox(p.sandboxId);
+    if (stored.plan.sourceFingerprint !== sandbox.artifact.source.fingerprint) {
+      throw new AgentError(
+        'PLAN_MISMATCH',
+        'This plan no longer matches the sandbox it came from.',
+      );
+    }
+    const target = this.connections.requirePurpose(p.targetConnectionId, 'target');
+    try {
+      const result = await applyPromotion(
+        target.executor,
+        stored.plan,
+        { confirmPlanId: p.planId },
+        {
+          statementTimeoutMs: sandbox.limits?.statementTimeoutMs ?? 30_000,
+          targetIdentity: connectionIdentity(target),
+        },
+      );
+      this.appliedPlans.add(p.planId);
+      this.plans.delete(p.planId);
+      for (const executionId of stored.executionIds) {
+        const execution = sandbox.executions.get(executionId);
+        if (execution) {
+          sandbox.storedChanges -= execution.changes.length;
+          sandbox.executions.delete(executionId);
+        }
+      }
+      for (const [planId, plan] of this.plans) {
+        if (plan.sandboxId !== p.sandboxId) continue;
+        if (plan.executionIds.some((id) => stored.executionIds.includes(id))) {
+          this.plans.delete(planId);
+        }
+      }
+      return result;
+    } catch (error) {
+      if (error instanceof PromotionError && error.code === 'COMMIT_OUTCOME_UNKNOWN') {
+        // Never allow an automatic or user-driven replay of a plan whose commit
+        // may have succeeded. The plan stays stored for inspection only.
+        this.uncertainPlans.add(p.planId);
+      }
+      throw mapError(error);
+    }
+  }
+
+  private async cancelRequest(
+    requestId: string,
+  ): Promise<{ cancelled: boolean; sandboxId?: string }> {
+    const sandboxId = this.activeRequests.get(requestId);
+    if (!sandboxId) return { cancelled: false };
+    const sandbox = this.sandboxes.get(sandboxId);
+    if (!sandbox) return { cancelled: false };
+    if (!sandbox.session.cancel) return { cancelled: false };
+    await sandbox.session.cancel(
+      'The sandbox operation was cancelled. Recreate the sandbox to continue.',
+    );
+    return { cancelled: true, sandboxId };
+  }
+
+  private sandboxProvider(): SandboxProvider {
+    return new PgliteSandboxProvider({ workerPath: this.options.workerPath });
+  }
+
+  private requireSandbox(sandboxId: string): SandboxRecord {
+    const sandbox = this.sandboxes.get(sandboxId);
+    if (!sandbox) {
+      throw new AgentError('SANDBOX_NOT_FOUND', 'That sandbox does not exist or was destroyed.');
+    }
+    return sandbox;
+  }
+
+  async dispose(): Promise<void> {
+    await this.connections.closeAll();
+    const sandboxes = [...this.sandboxes.values()];
+    this.sandboxes.clear();
+    await Promise.allSettled(sandboxes.map((sandbox) => sandbox.session.close()));
+  }
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message.slice(0, 2_000) : 'The operation failed.';
+}
+
+function mapError(error: unknown): AgentError {
+  if (error instanceof AgentError) return error;
+  if (error instanceof PromotionError) {
+    return new AgentError(error.code, error.message);
+  }
+  if (error instanceof SandboxWorkerError) {
+    return new AgentError(error.code, error.message);
+  }
+  if (error instanceof SandboxProviderError) {
+    return new AgentError(error.code, error.message);
+  }
+  if (error instanceof z.ZodError) {
+    return new AgentError('INVALID_DATA', 'Internal data validation failed.');
+  }
+  return new AgentError('OPERATION_FAILED', errorMessage(error));
+}

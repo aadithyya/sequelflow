@@ -1,0 +1,609 @@
+SEQUELFLOW 0.1.0
+ENGINEERING REPORT: WHAT IT IS, HOW IT WORKS, AND EVERY CONCERN FACED SO FAR
+
+Date: 2026-12-11
+Repository: /Users/adithyavinod/Downloads/sequelflow
+Version: 0.1.0 (pre-release; not published to any marketplace)
+Environment used for every claim below: macOS, Node.js 26.13.1, npm 11.20.0,
+no native PostgreSQL server, no psql, no Docker, no VS Code ("code") binary.
+
+How to read this report
+
+This is a plain-language engineering report, not a sales document. Where it
+says something works, that means a command was run here and passed. Where it
+says "not tested", no amount of reading the code substitutes for the missing
+environment. Section 3 lists the verified state; sections 4 and 5 list every
+concern encountered, including the ones that remain open.
+
+-------------------------------------------------------------------------------
+1. WHAT SEQUELFLOW IS
+-------------------------------------------------------------------------------
+
+1.1 The problem it targets
+
+Changing production data with SQL is risky in a specific, boring way. The
+dangerous part is rarely typing the wrong keyword. It is that you cannot see,
+before you commit, exactly which rows a statement will touch, what their old
+values were, and what will happen if the same change is applied to a database
+that has drifted since you looked.
+
+SequelFlow is a VS Code extension that inserts a reviewable step between "write
+a DML statement" and "touch the real database":
+
+  1. it analyses the statement with the real PostgreSQL grammar,
+  2. it reproduces the relevant schema and data in a disposable local sandbox,
+  3. it runs the statement there, captures before/after images of every changed
+     row, and shows them,
+  4. it builds a promotion plan from those captured changes, and
+  5. only on explicit confirmation does it apply that plan to the target
+     database, inside one transaction, after re-checking that the target still
+     matches what was reviewed.
+
+It is aimed at INSERT, UPDATE and DELETE on existing tables. It is not a
+migration tool, not a schema-diff tool, and not an ORM.
+
+1.2 What a user actually does
+
+  - Opens the SequelFlow workbench from the command palette or the SQL editor
+    title bar.
+  - Adds connection profiles. Passwords go into VS Code SecretStorage, never
+    into settings or the webview.
+  - Marks one profile as a source and, separately, one as a target. A source
+    session is forced read-only and can never be used as a promotion target.
+  - Writes a single SQL statement and lets it be analysed as they type. The
+    analysis produces diagnostics and a risk classification.
+  - Creates a sandbox. Either schema only ("none") or schema plus data
+    ("all", which requires an explicit acknowledgement).
+  - Runs the statement in the sandbox. Reads run immediately; writes require an
+    explicit "Run in Sandbox" confirmation.
+  - Reviews the captured change set: operation, primary key, changed columns,
+    before image, after image.
+  - Requests a promotion plan, reviews the ordered steps and any blockers, and
+    applies it. Plans are single-use.
+
+1.3 What it deliberately does not do
+
+  - It does not promote schema changes, MERGE, data-modifying CTEs, or more than
+    one mutation per statement.
+  - It does not promote changes to primary keys, unique keys, or referenced
+    foreign-key keys.
+  - It does not promote when a table has user triggers, row-level security, or
+    rewrite rules, because those can change effects behind the plan's back.
+  - It does not promote composite-typed column values, multidimensionally
+    indexed arrays, or change sets that were truncated.
+  - It does not re-create range or multirange types, or types owned by
+    extensions.
+  - It does not retry a commit whose outcome is unknown.
+
+-------------------------------------------------------------------------------
+2. HOW IT WORKS
+-------------------------------------------------------------------------------
+
+2.1 Three processes, three trust levels
+
+  A. VS Code extension host (Node).
+     Activation, commands, diagnostics, webview plumbing, and credential
+     handling. Owns SecretStorage. Never receives arbitrary target SQL from the
+     webview.
+
+  B. Local agent child process (Node, started by the extension).
+     Owns database connections, the parser/policy engine, the sandbox registry,
+     captured executions, and promotion plans. Speaks newline-delimited JSON
+     (NDJSON) over stdin/stdout. Holds credentials only for the specific
+     connection request that needs them.
+
+  C. Sandbox worker thread.
+     Runs PGlite (PostgreSQL compiled to WebAssembly) inside the agent process
+     but on its own thread, so a runaway query can be terminated by killing the
+     worker instead of the editor or the agent. It receives a snapshot and
+     execution requests and has no route to the target database.
+
+The webview is the only component that renders untrusted-by-default content. It
+has no Node.js access, receives state through a typed schema, never sees a
+password, and never sees a connection string.
+
+2.2 The wire protocol
+
+Every request is { v: 1, id, method, params }. Every response is
+{ v: 1, id, type: "response", ok, result | error }. Zod schemas exist for the
+envelope, for each method's params, and for each method's successful result.
+
+  - The client validates outgoing params before writing them. A mismatch is
+    rejected locally with INVALID_REQUEST, and the error reports the method and
+    failing path, not the values, so a password cannot leak into a log.
+  - The agent validates the envelope and params again. It never trusts the
+    client's verdict.
+  - The client validates each result against the per-method contract before the
+    controller or webview can use it. A mismatch is INVALID_RESPONSE. Nothing
+    is cast and rendered unchecked.
+  - Request schemas are strict; result schemas allow additive unknown fields so
+    an agent upgrade stays forward-compatible. The provider descriptor is the
+    one strict result object.
+  - Every line is capped at 16 MiB in both directions.
+
+Methods: hello, connection.test, connection.open/close, schema.introspect,
+sandbox.create, sandbox.execute, sandbox.refresh/reset/destroy, promotion.plan,
+promotion.apply, cancel, shutdown.
+
+2.3 Creating a sandbox (the snapshot)
+
+  1. The agent opens the source session and forces
+     default_transaction_read_only = on.
+  2. It introspects the catalog and computes a versioned fingerprint (currently
+     v4). The fingerprint covers tables, columns, constraints, indexes,
+     triggers (by function identity), rules, RLS policies and policies,
+     relations, sequences, functions, user-defined types (enum labels, domain
+     base type and constraints, composite attributes), extensions, and other
+     safety-relevant objects.
+  3. It reads schema, rows and sequence state in one REPEATABLE READ, READ ONLY
+     transaction. Rows are streamed with a cursor in batches under row-count,
+     total-byte, per-row-byte and duration limits.
+  4. It emits ordered DDL: user-defined enum/domain/composite types first, in
+     dependency order, then tables, then secondary objects. Identifiers are
+     quoted and schema-qualified where needed. A table that uses a range or
+     multirange type aborts the snapshot before any DDL is applied.
+  5. The provider starts a PGlite instance, applies the DDL and bounded data,
+     installs audit triggers, resets sequences, and reports the resulting
+     fingerprint and server version. The extension compares that fingerprint
+     with the source fingerprint.
+
+Sandbox limits are explicit and reported back: statement timeout, row count,
+result bytes, change-record count, and change bytes.
+
+2.4 Running a statement and capturing changes
+
+  1. The extension sends exactly one statement the user selected.
+  2. The agent re-parses it with libpg-query 18.3.0 (the PostgreSQL 18 grammar
+     compiled to WebAssembly) and re-applies policy. The UI's analysis is never
+     treated as authority.
+  3. Reads run in a transaction with a cursor and row/byte caps.
+  4. Writes require explicitRun = true. Inside one transaction the worker runs
+     the statement, then reads the audit log written by per-table triggers.
+  5. Each trigger records the table, operation, old and new primary key, and
+     the full old and new row as JSONB, plus exact text for bigint/numeric
+     columns whose digits JSON numbers would round.
+  6. The trigger enforces the record-count cap and the byte cap itself, so the
+     audit table cannot grow without bound. When either cap is crossed it marks
+     the set truncated and stops recording.
+  7. The agent returns the changes with warnings. A truncated set is visible but
+     is blocked from promotion.
+  8. Captured executions are retained in agent memory up to 100 executions or
+     50,000 changes; older ones are evicted.
+
+2.5 Promotion
+
+promotion.plan:
+  - validates every selected execution,
+  - requires source and target fingerprints to match,
+  - rejects key and foreign-key-column changes, cascading deletes, RLS, user
+    rules, user triggers, duplicate row changes, unsafe sequences, composite
+    columns, multidimensional arrays, JSON values with unrepresentable
+    integers, and truncated change sets,
+  - orders steps DELETE, then UPDATE, then INSERT,
+  - computes a digest, sets a 15-minute expiry, and binds the plan to the
+    reviewed target endpoint identity.
+
+promotion.apply accepts only a planId. It verifies the digest, expiry, target
+identity and fingerprints, locks every affected table in deterministic order,
+re-introspects the target, and inside one transaction:
+  - applies each step with parameter binding,
+  - verifies affected-row counts and before-images,
+  - re-checks triggers, rules and RLS per table,
+  - advances owned sequences, refusing cycling or unowned ones,
+  - re-introspects before commit, then commits.
+
+Any error rolls back. A connection-level failure during COMMIT becomes
+COMMIT_OUTCOME_UNKNOWN: the plan is retained but can never be replayed, because
+nobody can prove whether the commit landed. A successfully applied plan is
+single-use.
+
+2.6 Failure rules used throughout
+
+  - Fail closed. An unknown statement family, unknown function, unknown
+    operator, missing rule, oversized AST, or parse failure blocks.
+  - One statement at a time. Multi-statement batches cannot be run as a unit.
+  - Writes need explicit confirmation, and promotion is a second, separate
+    confirmation.
+  - The webview never receives credentials or arbitrary target SQL. It can only
+    reference a plan the agent built.
+  - Destructive operations are allowed only inside the disposable sandbox.
+
+-------------------------------------------------------------------------------
+3. VERIFIED STATE AT A GLANCE
+-------------------------------------------------------------------------------
+
+Typecheck (tsc --noEmit)                          PASS
+ESLint                                            PASS
+Prettier (prettier --check .)                     PASS
+Production build                                  PASS
+Test suite                                        15 files, 168 passed,
+                                                  1 skipped (native run)
+Production dependency audit                       0 vulnerabilities
+VSIX packaging                                    396 files, 8.26 MB
+Packaged-agent end-to-end verification            PASS
+Native PostgreSQL execution                       NOT TESTED
+VS Code activation, webview, SecretStorage        NOT TESTED
+CI native-conformance job on a real runner        NOT TESTED
+Docker sandbox                                    NOT IMPLEMENTED
+Marketplace publish                               NOT APPLICABLE
+
+Artifact: sequelflow-0.1.0.vsix, 8,656,187 bytes,
+SHA-256 fadfa4a1b9bd211ea55e1079b1147e6eab4d68b6bb797ccba39f5933ace213a3
+
+The packaged-agent verification extracts the VSIX, drives the packaged agent
+against two PostgreSQL-wire endpoints, and proves: handshake and provider
+descriptor, read-only source session, sandbox provisioning with matching
+fingerprint, a read, a captured write, an eligible plan, an applied promotion
+into a second database, a rejected plan replay, an oversized request rejected
+and recovered from, a wide mutation truncated and blocked from promotion, and a
+deliberately oversized response rejected with one small MESSAGE_TOO_LARGE line.
+
+-------------------------------------------------------------------------------
+4. CONCERNS FACED, IN THE ORDER THEY WERE FOUND
+-------------------------------------------------------------------------------
+
+The work was organised as twelve milestones. Each was a concern, not a feature
+request. This section states each concern plainly: what was wrong, why it
+mattered, what was done, what proof exists, and what is still uncertain.
+
+--- Milestone 1: the safety model was mostly decorative -----------------------
+
+Concern: several controls looked present but did not hold under adversarial
+input.
+
+  1. Trigger detection was by name. A user table with a trigger named like ours
+     was treated as ours; a renamed one was missed. Detection is now by the
+     trigger function's identity, with ownership metadata as corroboration
+     only.
+  2. The schema fingerprint ignored triggers, rules, RLS policies, relations,
+     functions and type details, so a target could differ in ways the plan did
+     not notice. The fingerprint is now versioned and covers all of them.
+  3. The snapshot was not a single consistent read, so schema and rows could be
+     read from different points in time. It is now one REPEATABLE READ,
+     READ ONLY transaction with a cursor.
+  4. Snapshot reads were unbounded. Row, total-byte, per-row-byte and duration
+     limits now apply, and full data copy needs explicit acknowledgement.
+  5. Change capture was unbounded in the database.
+  6. Promotion plans could be tampered with, replayed, or applied to a different
+     target than the one reviewed. Plans now carry a digest, a 15-minute expiry,
+     and a binding to the target endpoint identity, and are single-use.
+  7. A commit that failed in flight was treated as a normal failure. It is now
+     COMMIT_OUTCOME_UNKNOWN, which blocks replay.
+  8. Sequence handling could produce duplicate or non-monotonic keys. Owned
+     sequences are advanced; cycling, unowned and missing-sequence cases fail
+     closed.
+
+Residual: sequence concurrency against a native server is still unverified.
+
+--- Milestone 2: the sandbox was welded to one engine ------------------------
+
+Concern: the sandbox was PGlite-specific code with no declared fidelity, so a
+future native engine or Docker provider had no contract to satisfy, and users
+could not tell what "sandbox" meant.
+
+What was done: a SandboxProvider/SandboxSession contract; the default PGlite
+worker provider; a session provider that runs the same snapshot, capture and
+limit code over any SQL executor; an experimental native provider that is not
+wired into the agent and fails closed unless the database is empty, named with
+the sequelflow_sandbox_ prefix, writable, not a PGlite endpoint, and grants
+CREATE; and a provider-agnostic conformance suite of twelve checks, including
+exact numeric scalar and array capture. hello and sandbox.create now report the
+engine, server version, isolation model and fidelity.
+
+Residual: the native provider has never been run against a native server. The
+"fidelity" descriptor is a declaration, not a test result, for that engine.
+
+--- Milestone 3: results were cast, not validated ----------------------------
+
+Concern: the extension accepted whatever the agent returned, typed it, and
+handed it to the webview. A malformed or partially written result could render
+incorrectly or crash the UI with no clear failure.
+
+What was done: a Zod result schema per method; client-side validation before
+any consumer sees the value; INVALID_RESPONSE on mismatch; strict provider
+descriptor; forward-compatible additive fields elsewhere. Tests assert that
+every exercised live result matches its schema and that malformed payloads are
+rejected.
+
+Residual: validation is structural. A well-formed but semantically wrong result
+still relies on the agent's own checks.
+
+--- Milestone 4: user-defined types were not reproduced ----------------------
+
+Concern: enums, domains and composite types were not recreated in the sandbox,
+or were created in the wrong order, so tables using them failed or silently
+changed behavior. Range and multirange tables failed late, after partial DDL.
+
+What was done: catalog-driven DDL for enums, domains and composites, ordered by
+inter-type dependency before tables; domain defaults, NOT NULL, collations and
+check constraints reproduced; type names schema-qualified so they resolve
+regardless of search_path; range/multirange tables rejected before any DDL; the
+fingerprint extended to composite attributes, domain constraints and namespaces.
+
+Residual: extension-owned base types are still not recreated, and composite
+values are not promotable.
+
+--- Milestone 5: the typed protocol boundary was cast-based ----------------
+
+Concern: call sites cast results to the shape they expected, so a renamed or
+missing field would be a runtime bug rather than a compile error.
+
+What was done: one schema map from which MethodName, MethodParams and
+MethodResult are inferred; methodSchemas declared with satisfies so a request
+contract cannot exist without a result contract; overloaded client methods; a
+generic controller wrapper. No call site casts a result.
+
+Residual: none specific; this is a structural guarantee.
+
+--- Milestone 6: the native path had no CI ----------------------------------
+
+Concern: the conformance suite could only be run by hand, so nothing would catch
+native regressions.
+
+What was done: a CI workflow with a verify job and a native-conformance job
+(PG 14-18 matrix) driven by SEQUELFLOW_NATIVE_PG_URL. The YAML was validated.
+
+Residual: the job has never executed on a runner. This is a definition, not
+evidence.
+
+--- Milestone 7: requests were not validated before sending ----------------
+
+Concern: a malformed or oversized outgoing request was discovered by the agent,
+or not at all, and error paths risked echoing parameter values.
+
+What was done: client-side per-method request validation with INVALID_REQUEST,
+a failing path instead of values, and strict request schemas. The agent still
+re-validates.
+
+Residual: none specific.
+
+--- Milestone 8: IPC buffering was unbounded in both directions ------------
+
+Concern: readline was used on both ends. A peer could send an endless line and
+grow memory until the process died; a large result could kill the channel
+without a usable error.
+
+What was done: a shared BoundedLineReader that counts bytes as they arrive,
+caps a line at 16 MiB, drops the rest of an oversized line and resynchronises on
+the next newline. The client fails closed on an oversized agent line (reject
+pending work, kill the child, reject later calls). The agent answers an
+oversized inbound line with one MESSAGE_TOO_LARGE reply and keeps serving, and
+replaces an oversized response with a MESSAGE_TOO_LARGE error instead of writing
+a line the client must reject. The echoed request id is truncated to the
+protocol maximum so a malformed peer cannot amplify a request into an equally
+large reply.
+
+Residual: the cap protects the channel, not process memory. See Milestone 12.
+
+--- Milestone 9: exact bigint and numeric values were silently corrupted ----
+
+Concern: capture read rows through to_jsonb, which renders bigint and numeric as
+JSON numbers. JSON.parse in the driver rounds anything beyond 2^53. A change to
+a large identifier or a high-precision amount could be captured rounded, then
+compared and promoted rounded, with no error. This is the worst class of bug
+here: silent data corruption that passes every structural check.
+
+What was done: exact-numeric columns are re-read as text inside the same
+transaction (before_row ->> $n), and those exact values are substituted into the
+captured images before changedColumns is computed. Canonicalization became
+type-aware so a rounded value can never compare equal to an exact one. If
+exactness cannot be established at plan time, the change is blocked rather than
+guessed.
+
+Residual: verified on PGlite only. PGlite returns bigint as BigInt and
+numeric/interval as text; node-postgres returns decimal strings and a
+postgres-interval object. The object and alias handling is unit-tested but has
+not been observed against a native server.
+
+--- Milestone 10: exact numeric arrays had the same problem -----------------
+
+Concern: bigint[] and numeric[] elements were captured as JSON numbers, so each
+element could round independently. Domain-wrapped arrays were not recognised as
+arrays at all.
+
+What was done: array detection follows domains to the resolved base type;
+elements are captured individually as exact text with WITH ORDINALITY; the
+snapshot normalises BigInt recursively; binding emits a correctly quoted
+PostgreSQL array literal; multidimensional arrays are blocked at plan time with
+an explicit reason; a 39-digit numeric[] with a NULL element is part of the
+conformance and value-fidelity tests.
+
+Residual: same native-shape caveat as Milestone 9.
+
+--- Milestone 11: the response backstop was asserted, not proven -----------
+
+Concern: Milestone 8's oversized-response path had only a unit test. The
+report also contained a wrong prescription: it claimed an end-to-end proof
+needed maxResultBytes raised above the IPC cap. That is impossible, because the
+protocol caps maxResultBytes at 12 MiB, below the 16 MiB line cap.
+
+The real cause was different and worse: maxResultBytes bounds only rows, while
+change records were bounded only by count. Twenty rows of one megabyte of text
+produced a genuine 20,005,967-byte result in about 127 ms.
+
+What was done: an end-to-end test that bundles and spawns the real agent entry
+point plus the real sandbox worker, drives raw NDJSON with a byte-counting
+client, and proves that the ~20 MB result becomes one small MESSAGE_TOO_LARGE
+reply; that no line written exceeds 16 MiB; that the mutation still took
+effect; that the same process answers hello afterwards; and that a second
+oversized result is rejected the same way. The packaged VSIX was given the same
+proof and reports oversize=ok. The test was mutation-checked: disabling the
+encoder's size rejection makes it fail.
+
+Residual: the result was still fully built before being rejected, and the
+mutation committed while the client lost the execution id, so that change set
+could not be planned or promoted. That is fail-closed for the target but
+surprising for the user.
+
+--- Milestone 12: the byte cap protected the channel, not memory -----------
+
+Concern: a count cap cannot bound memory when one row can be megabytes. A single
+mutation could allocate an arbitrarily large object before the IPC encoder ever
+measured it.
+
+What was done: maxChangeBytes (default 5 MiB, protocol ceiling 12 MiB) enforced
+inside the capture trigger with a change_bytes counter in the audit state table.
+The trigger counts each row's before/after images and primary keys in the same
+atomic upsert that counts records, stops recording when either cap is crossed,
+and marks the set truncated. Truncated sets cannot be promoted. Warnings now
+name which limit was hit. A redundant assembly-side budget re-checks what the
+agent retains. Tests cover the end-to-end truncation, a trigger-level probe
+that inspects the audit table before it is deleted, and the still-reachable
+16 MiB backstop at explicit ceilings. Removing the trigger byte check makes the
+probe fail.
+
+Residual, documented rather than hidden:
+  - Rows and changes are capped independently, so a caller raising both to
+    12 MiB can still build a reply above 16 MiB; the IPC backstop handles it.
+  - The trigger must detoast a row to measure it, so peak memory is the budget
+    plus one row image.
+  - The assembly-side guard is redundant by design and cannot be observed
+    independently while the trigger is correct. The report says so explicitly.
+
+-------------------------------------------------------------------------------
+5. CROSS-CUTTING CONCERNS THAT ARE NOT TIED TO ONE MILESTONE
+-------------------------------------------------------------------------------
+
+5.1 Everything is in memory
+Sandboxes, captured changes and plans live in the agent process. An agent crash
+or restart loses all of them. Cancelling an execution destroys the sandbox. This
+is a deliberate simplicity trade-off, but it means a long review session is
+fragile, and there is no resume.
+
+5.2 No review history or audit trail
+There is no persisted record of what was run, reviewed, blocked or promoted.
+For a tool whose whole purpose is review, that is a real gap. It also means
+"who promoted what, when" cannot be answered after the fact.
+
+5.3 The sandbox is not PostgreSQL
+The default engine is PGlite 0.6.1, which reports "PostgreSQL 19.0 (PGlite
+0.6.1)". It is good, but it is a WASM build with its own driver shapes. Anything
+that depends on the native server (TLS, authentication methods, pg_stat_ssl,
+real planner behavior, real sequence concurrency, native driver type shapes for
+interval and numeric) has not been observed here. The declared fidelity
+descriptor is honest about this, but a user may still over-trust "sandbox".
+
+5.4 The policy engine is conservative, not complete
+It blocks unknown functions and operators. That is correct, but it means
+legitimate statements using extensions SequelFlow has not catalogued are
+blocked rather than allowed. This will feel restrictive in real schemas.
+
+5.5 Promotion intentionally refuses a lot
+No schema changes, no MERGE, no data-modifying CTEs, no cascades, no RLS, no
+user triggers or rules, no key changes, no composite values, no multidimensional
+arrays, no truncated sets. Each refusal is defensible; together they mean a
+meaningful fraction of real-world statements cannot be promoted, only
+sandboxed.
+
+5.6 Large-change ergonomics
+A mutation over wide rows is truncated and becomes non-promotable. The user has
+to split the statement or narrow the columns. Correct, but a usability wall the
+UI does not yet guide around.
+
+5.7 Performance characteristics
+Result validation walks every returned row and changed value. The agent can
+build a large object before the IPC cap rejects it. A 20 MB insert completes in
+roughly 127 ms, so the cost is real but not pathological; there is no streaming
+path for change records.
+
+5.8 Webview quality is unverified
+CSP behavior, rendering, accessibility and localization were never exercised in
+a running editor. They are bundled and typechecked, which is not the same thing.
+
+5.9 Security-relevant gaps that remain
+  - TLS negotiation and certificate handling: not tested.
+  - Authentication methods beyond a plain password: not tested.
+  - Concurrent writers during promotion: the plan locks tables in a
+    deterministic order and re-checks fingerprints, but real contention was
+    never exercised against a native server.
+  - The agent is a trusted local process; there is no sandboxing of the agent
+    itself. Anyone who can run code as the user can read the credentials that
+    reach it.
+  - SecretStorage is the only credential store; there is no OS-keychain or
+    external secret manager integration.
+
+5.10 Environment and tooling friction actually hit
+  - Node was not on PATH in the shell used here; every command needed an
+    explicit PATH prefix.
+  - No native PostgreSQL, psql, pg_isready, Docker or code binary, which is why
+    several milestones end in NOT TESTED rather than PASS.
+  - The packaged VSIX embeds README and CHANGELOG, so editing either forces a
+    repackage and a hash refresh. Documentation is excluded from the VSIX, so
+    doc edits do not.
+  - VSIX bytes differ between builds even at identical size, because the zip
+    carries timestamps; only the hash recorded in STATUS matches the artifact on
+    disk.
+  - The repo still has zero commits. Every file is an untracked working-tree
+    file, so there is no reviewable diff, no history and no rollback point.
+    This is the single largest process risk in the project right now.
+  - A memory-logging tool used during development (claude-mem) has been signed
+    out since 2026-12-05 and cannot write; unrelated to SequelFlow, but it means
+    no session notes were persisted.
+
+5.11 Documentation accuracy was itself a concern
+Milestone 11 found that an earlier report gave a prescription that could not
+work (raising maxResultBytes past the IPC cap) and misidentified the trigger for
+an oversized reply. That was corrected in place, and later reports were written
+to name the mechanism and the residual gap explicitly. Treat any older sentence
+in MILESTONE-1 through MILESTONE-11 as historical; STATUS, LIMITATIONS and the
+latest milestone report are authoritative.
+
+-------------------------------------------------------------------------------
+6. WHAT IS NOT PROVEN (THE HONEST LIST)
+-------------------------------------------------------------------------------
+
+  - Native PostgreSQL source and target sessions: TLS, auth methods,
+    pg_stat_ssl, commit-failure classification.
+  - Native sandbox provisioning and the twelve conformance checks.
+  - Native driver shapes for interval and numeric, and for arrays of them.
+  - Concurrent sequence behavior under real write load.
+  - VS Code activation, all eleven commands, the webview, CSP, accessibility,
+    SecretStorage round-trips, and agent lifecycle inside the editor.
+  - The CI workflow on a real runner.
+  - Docker as a sandbox provider (not implemented, not merely untested).
+  - Marketplace metadata: publisher identity is a placeholder to confirm, and
+    no icon exists.
+  - Any claim about behavior on PostgreSQL versions older than the 18 grammar
+    used for parsing, beyond what the fingerprint and DDL generation imply.
+
+-------------------------------------------------------------------------------
+7. IF THIS WERE TO SHIP: ORDERED NEXT STEPS
+-------------------------------------------------------------------------------
+
+  1. Commit the working tree. Without history, nothing else is reviewable.
+  2. Run the full flow in a VS Code Extension Development Host and fix what
+     breaks: activation, commands, webview, SecretStorage, agent lifecycle.
+  3. Run the source/target paths and the conformance suite against a native
+     PostgreSQL 14-18 matrix; fix the first real driver-shape failures.
+  4. Exercise concurrent writers and sequence contention during promotion.
+  5. Decide Docker: implement a provider that passes the same conformance suite,
+     or remove the claim.
+  6. Close the one structural protocol gap: a composed budget so rows plus
+     changes cannot exceed 16 MiB by construction.
+  7. Add persisted review history and a promotion audit log, or state clearly
+     that the product does not have one.
+  8. Confirm the publisher ID, add an icon, and only then consider a
+     marketplace release.
+
+-------------------------------------------------------------------------------
+8. BOTTOM LINE
+-------------------------------------------------------------------------------
+
+SequelFlow is a real, working safety layer for a narrow and valuable job:
+reviewing and promoting row-level PostgreSQL changes. Its core claims are backed
+by tests that were run here, including a packaged-artifact end-to-end proof that
+spans parsing, policy, sandboxing, capture, planning, transactional apply and
+transport limits.
+
+The code-level hardening programme (twelve milestones) is complete for this
+environment. The product is not release-ready, and the reason is not a missing
+feature: it is that the two environments that matter most, a native PostgreSQL
+server and a running VS Code host, were never available. Until those paths are
+executed, "works" means "works against PostgreSQL-compatible endpoints and a
+packaged agent", which is a weaker claim than a user would assume from the
+extension's name.
+
+That distinction is stated everywhere in the repository rather than smoothed
+over, and that is the most important property of this report.
+
+END OF REPORT

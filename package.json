@@ -1,0 +1,172 @@
+{
+  "name": "sequelflow",
+  "displayName": "SequelFlow",
+  "description": "Safe PostgreSQL experimentation and change review inside VS Code.",
+  "version": "0.1.0",
+  "publisher": "aadithyya",
+  "license": "SEE LICENSE IN LICENSE",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/aadithyya/sequelflow.git"
+  },
+  "engines": {
+    "vscode": "^1.90.0",
+    "node": ">=20.11.0"
+  },
+  "categories": [
+    "Other",
+    "Programming Languages"
+  ],
+  "keywords": [
+    "postgresql",
+    "sql",
+    "sandbox",
+    "database",
+    "safety"
+  ],
+  "main": "./dist/extension.js",
+  "activationEvents": [
+    "onLanguage:sql",
+    "onCommand:sequelflow.openWorkbench"
+  ],
+  "contributes": {
+    "commands": [
+      {
+        "command": "sequelflow.openWorkbench",
+        "title": "SequelFlow: Open Workbench",
+        "icon": "$(beaker)"
+      },
+      {
+        "command": "sequelflow.runInSandbox",
+        "title": "SequelFlow: Run in Sandbox",
+        "icon": "$(play)"
+      },
+      {
+        "command": "sequelflow.analyzeDocument",
+        "title": "SequelFlow: Analyze SQL"
+      },
+      {
+        "command": "sequelflow.addConnection",
+        "title": "SequelFlow: Add Connection Profile"
+      },
+      {
+        "command": "sequelflow.testConnection",
+        "title": "SequelFlow: Test Connection"
+      },
+      {
+        "command": "sequelflow.removeConnection",
+        "title": "SequelFlow: Remove Connection Profile"
+      },
+      {
+        "command": "sequelflow.createSandbox",
+        "title": "SequelFlow: Create Sandbox"
+      },
+      {
+        "command": "sequelflow.resetSandbox",
+        "title": "SequelFlow: Reset Sandbox"
+      },
+      {
+        "command": "sequelflow.destroySandbox",
+        "title": "SequelFlow: Destroy Sandbox"
+      },
+      {
+        "command": "sequelflow.refreshSchema",
+        "title": "SequelFlow: Refresh Schema"
+      },
+      {
+        "command": "sequelflow.promoteChanges",
+        "title": "SequelFlow: Promote Reviewed Changes"
+      }
+    ],
+    "configuration": {
+      "title": "SequelFlow",
+      "properties": {
+        "sequelflow.analysis.debounceMs": {
+          "type": "number",
+          "default": 350,
+          "minimum": 100,
+          "maximum": 5000,
+          "description": "Debounce interval for SQL analysis. The default (350 ms) follows the original product design."
+        },
+        "sequelflow.execution.statementTimeoutMs": {
+          "type": "number",
+          "default": 30000,
+          "minimum": 1000,
+          "maximum": 600000,
+          "description": "PostgreSQL statement timeout enforced in the sandbox."
+        },
+        "sequelflow.execution.maxRows": {
+          "type": "number",
+          "default": 1000,
+          "minimum": 1,
+          "maximum": 100000,
+          "description": "Maximum rows returned to the webview."
+        },
+        "sequelflow.execution.maxResultBytes": {
+          "type": "number",
+          "default": 5242880,
+          "minimum": 1024,
+          "maximum": 12582912,
+          "description": "Maximum serialized result payload size. Kept below the agent's 16 MiB IPC message limit."
+        }
+      }
+    },
+    "menus": {
+      "editor/title": [
+        {
+          "command": "sequelflow.runInSandbox",
+          "when": "resourceLangId == sql",
+          "group": "navigation"
+        },
+        {
+          "command": "sequelflow.openWorkbench",
+          "when": "resourceLangId == sql",
+          "group": "navigation"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "sequelflow.runInSandbox",
+          "when": "resourceLangId == sql"
+        }
+      ]
+    }
+  },
+  "scripts": {
+    "clean": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\"",
+    "build": "node scripts/build.mjs",
+    "build:prod": "node scripts/build.mjs --production",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint .",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "test": "vitest run",
+    "test:native": "vitest run test/provider-conformance.test.ts",
+    "test:watch": "vitest",
+    "check": "npm run typecheck && npm run lint && npm run format:check && npm run test && npm run build",
+    "package": "npm run build:prod && vsce package",
+    "verify:vsix": "node scripts/verify-vsix.mjs",
+    "audit": "npm audit --omit=dev"
+  },
+  "dependencies": {
+    "@electric-sql/pglite": "^0.6.1",
+    "libpg-query": "18.3.0",
+    "pg": "8.23.1",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@electric-sql/pglite-socket": "^0.3.1",
+    "@types/node": "^24.10.0",
+    "@types/pg": "^8.15.6",
+    "@types/vscode": "^1.90.0",
+    "@typescript-eslint/eslint-plugin": "^8.46.0",
+    "@typescript-eslint/parser": "^8.46.0",
+    "@vscode/vsce": "^3.6.2",
+    "esbuild": "^0.25.10",
+    "eslint": "^9.38.0",
+    "fast-check": "^4.3.0",
+    "prettier": "^3.6.2",
+    "typescript": "^5.9.3",
+    "vitest": "^3.2.4"
+  }
+}
