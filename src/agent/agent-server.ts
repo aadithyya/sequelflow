@@ -28,6 +28,14 @@ import {
   type CoverageEntry,
 } from './promotion/coverage';
 import type { PromotionPlan } from './promotion/types';
+import {
+  FilePromotionLedger,
+  PromotionLedgerError,
+  defaultLedgerPath,
+  resolveEntryStatus,
+  type LedgerResolution,
+  type PromotionLedgerEntry,
+} from './promotion/ledger';
 
 const AGENT_VERSION = '0.1.0';
 const MAX_STORED_EXECUTIONS = 100;
@@ -64,6 +72,11 @@ interface StoredPlan {
 
 export interface AgentServerOptions {
   readonly workerPath: string;
+  /**
+   * Durable promotion ledger path. Defaults to SEQUELFLOW_LEDGER_PATH, then
+   * SEQUELFLOW_STATE_DIR, then ~/.sequelflow/promotion-ledger.jsonl.
+   */
+  readonly ledgerPath?: string;
 }
 
 export interface AgentResponse {
@@ -79,8 +92,15 @@ export class AgentServer {
   private readonly uncertainPlans = new Set<string>();
   private readonly activeRequests = new Map<string, string>();
   private readonly parser = new PostgresSqlParser();
+  private readonly ledger: FilePromotionLedger;
+  private readonly options: AgentServerOptions;
 
-  constructor(private readonly options: AgentServerOptions) {}
+  constructor(options: AgentServerOptions) {
+    this.options = options;
+    this.ledger = new FilePromotionLedger({
+      path: options.ledgerPath ?? defaultLedgerPath(),
+    });
+  }
 
   async handle(raw: unknown): Promise<AgentResponse> {
     const envelope = requestEnvelopeSchema.safeParse(raw);
@@ -188,6 +208,10 @@ export class AgentServer {
       case 'promotion.apply': {
         const p = params as MethodParams<'promotion.apply'>;
         return { result: await this.applyStoredPlan(p) };
+      }
+      case 'promotion.status': {
+        const p = params as MethodParams<'promotion.status'>;
+        return { result: await this.promotionStatus(p) };
       }
       case 'cancel': {
         const p = params as MethodParams<'cancel'>;
@@ -539,6 +563,8 @@ export class AgentServer {
       );
     }
     const target = this.connections.requirePurpose(p.targetConnectionId, 'target');
+    const targetIdentity = connectionIdentity(target);
+    let attempted = false;
     try {
       const result = await applyPromotion(
         target.executor,
@@ -546,7 +572,36 @@ export class AgentServer {
         { confirmPlanId: p.planId },
         {
           statementTimeoutMs: sandbox.limits?.statementTimeoutMs ?? 30_000,
-          targetIdentity: connectionIdentity(target),
+          targetIdentity,
+          onAttempt: async () => {
+            try {
+              await this.ledger.begin({
+                planId: stored.plan.id,
+                planDigest: stored.plan.digest,
+                targetIdentity,
+                sandboxId: stored.plan.sandboxId,
+                summary: stored.plan.summary,
+                coverageExecutions: stored.plan.coverage.length,
+              });
+              attempted = true;
+            } catch (error) {
+              if (error instanceof PromotionLedgerError) {
+                throw new PromotionError(
+                  error.code === 'PLAN_ALREADY_ATTEMPTED'
+                    ? 'PLAN_ALREADY_ATTEMPTED'
+                    : 'LEDGER_UNAVAILABLE',
+                  error.message,
+                );
+              }
+              throw new PromotionError(
+                'LEDGER_UNAVAILABLE',
+                'SequelFlow could not record this promotion attempt durably, so nothing was applied.',
+              );
+            }
+          },
+          onTransactionId: async (xid) => {
+            await this.ledger.setTransactionId(stored.plan.id, xid);
+          },
         },
       );
       this.appliedPlans.add(p.planId);
@@ -564,8 +619,40 @@ export class AgentServer {
           this.plans.delete(planId);
         }
       }
-      return result;
+      // COMMIT already succeeded. A failure to update the local ledger must not
+      // turn a committed promotion into an error: the recorded `pending` entry
+      // still has the target transaction id, so promotion.status can confirm it.
+      let ledgerRecorded = true;
+      try {
+        await this.ledger.finish(p.planId, 'committed');
+      } catch {
+        ledgerRecorded = false;
+      }
+      if (!ledgerRecorded) {
+        return {
+          ...result,
+          ledgerRecorded,
+          warnings: [
+            ...result.warnings,
+            `The promotion committed, but its local ledger entry could not be updated. Its target transaction id is ${result.xid}; use promotion.status to confirm the outcome.`,
+          ],
+        };
+      }
+      return { ...result, ledgerRecorded };
     } catch (error) {
+      if (attempted) {
+        const code = error instanceof PromotionError ? error.code : 'AGENT_FAILURE';
+        const outcome =
+          error instanceof PromotionError && error.code === 'COMMIT_OUTCOME_UNKNOWN'
+            ? 'unknown'
+            : 'aborted';
+        try {
+          await this.ledger.finish(p.planId, outcome, code);
+        } catch {
+          // The original failure is more important. The ledger retains the
+          // transaction id, so promotion.status can still resolve it.
+        }
+      }
       if (error instanceof PromotionError && error.code === 'COMMIT_OUTCOME_UNKNOWN') {
         // Never allow an automatic or user-driven replay of a plan whose commit
         // may have succeeded. The plan stays stored for inspection only.
@@ -573,6 +660,57 @@ export class AgentServer {
       }
       throw mapError(error);
     }
+  }
+
+  private async promotionStatus(p: MethodParams<'promotion.status'>): Promise<unknown> {
+    let entry: PromotionLedgerEntry | undefined;
+    try {
+      entry = await this.ledger.get(p.planId);
+    } catch (error) {
+      throw mapError(error);
+    }
+    if (!entry) {
+      return {
+        planId: p.planId,
+        status: 'not-found',
+        resolvedAgainstTarget: false,
+        message:
+          'No promotion attempt is recorded for this plan id on this agent. The plan may belong to another machine or a ledger that was removed.',
+      };
+    }
+    const target = p.targetConnectionId
+      ? this.connections.requirePurpose(p.targetConnectionId, 'target')
+      : undefined;
+    const resolution = await resolveEntryStatus(
+      entry,
+      target ? { identity: connectionIdentity(target), executor: target.executor } : undefined,
+    );
+    if (resolution.resolvedAgainstTarget) {
+      try {
+        await this.ledger.resolve(
+          p.planId,
+          resolution.status === 'resolved-committed' ? 'committed' : 'aborted',
+        );
+      } catch {
+        // The confirmed answer is still returned; the next status call retries
+        // the ledger update.
+      }
+    }
+    return {
+      planId: entry.planId,
+      status: resolution.status,
+      resolvedAgainstTarget: resolution.resolvedAgainstTarget,
+      ...(entry.xid ? { xid: entry.xid } : {}),
+      targetIdentity: entry.targetIdentity,
+      sandboxId: entry.sandboxId,
+      startedAt: entry.startedAt,
+      updatedAt: entry.updatedAt,
+      ...(entry.finishedAt ? { finishedAt: entry.finishedAt } : {}),
+      ...(entry.resolvedAt ? { resolvedAt: entry.resolvedAt } : {}),
+      ...(entry.errorCode ? { errorCode: entry.errorCode } : {}),
+      summary: entry.summary,
+      message: statusMessage(entry, resolution.status, resolution.reason),
+    };
   }
 
   private async cancelRequest(
@@ -613,9 +751,48 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message.slice(0, 2_000) : 'The operation failed.';
 }
 
+function statusMessage(
+  entry: PromotionLedgerEntry,
+  status: LedgerResolution['status'],
+  reason: LedgerResolution['reason'],
+): string {
+  switch (status) {
+    case 'not-found':
+      return 'No promotion attempt is recorded for this plan id on this agent.';
+    case 'resolved-committed':
+      return 'The target transaction log confirms this promotion committed.';
+    case 'resolved-aborted':
+      return 'The target transaction log confirms this promotion was aborted; no row change was applied.';
+    case 'committed':
+      return 'The agent recorded this promotion as committed. It has not been re-confirmed against the target.';
+    case 'aborted':
+      return 'The agent recorded this promotion as aborted; no row change was applied.';
+    case 'pending':
+      return reason === 'still-in-progress'
+        ? 'The target reports that the promotion transaction is still in progress. Do not retry; check again shortly.'
+        : 'A promotion attempt is recorded but has not finished. Do not retry; check again shortly.';
+    case 'unknown':
+      if (reason === 'no-xid') {
+        return entry.status === 'aborted'
+          ? 'The agent recorded this promotion as aborted.'
+          : 'The attempt is recorded, but no target transaction id was captured. Its outcome cannot be confirmed; inspect the target rows before doing anything else.';
+      }
+      if (reason === 'no-target') {
+        return 'The outcome is unconfirmed. Reopen the target connection and call promotion.status again to check the target transaction log.';
+      }
+      if (reason === 'identity-mismatch') {
+        return 'The supplied target connection is not the endpoint this attempt was made against. Refusing to treat it as confirmation.';
+      }
+      return 'The target could not confirm the transaction id; it may be too old or unsupported. Its outcome remains unknown.';
+  }
+}
+
 function mapError(error: unknown): AgentError {
   if (error instanceof AgentError) return error;
   if (error instanceof PromotionError) {
+    return new AgentError(error.code, error.message);
+  }
+  if (error instanceof PromotionLedgerError) {
     return new AgentError(error.code, error.message);
   }
   if (error instanceof SandboxWorkerError) {

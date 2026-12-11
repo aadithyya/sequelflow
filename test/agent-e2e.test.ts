@@ -1,6 +1,7 @@
 import { afterEach, beforeAll, describe, expect, it } from 'vitest';
 import path from 'node:path';
-import { mkdir } from 'node:fs/promises';
+import { appendFile, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
 import { build } from 'esbuild';
 import { PGlite } from '@electric-sql/pglite';
 import { PGLiteSocketServer } from '@electric-sql/pglite-socket';
@@ -29,6 +30,7 @@ interface Running {
   targetServer: PGLiteSocketServer;
   sourceDb: PGlite;
   targetDb: PGlite;
+  ledgerPath: string;
   call: (method: string, params: unknown) => Promise<unknown>;
   targetConfig: { host: string; port: number };
 }
@@ -63,7 +65,7 @@ afterEach(async () => {
   await current.targetDb.close();
 });
 
-async function start(): Promise<Running> {
+async function start(options: { ledgerPath?: string } = {}): Promise<Running> {
   const sourceDb = new PGlite();
   const targetDb = new PGlite();
   await sourceDb.waitReady;
@@ -74,7 +76,10 @@ async function start(): Promise<Running> {
   const targetServer = new PGLiteSocketServer({ db: targetDb, port: 0, host: '127.0.0.1' });
   await sourceServer.start();
   await targetServer.start();
-  const server = new AgentServer({ workerPath });
+  const ledgerPath =
+    options.ledgerPath ??
+    path.join(process.cwd(), 'test', '.tmp', 'ledger', `ledger-${randomUUID()}.jsonl`);
+  const server = new AgentServer({ workerPath, ledgerPath });
   let counter = 0;
   const call = async (method: string, params: unknown): Promise<unknown> => {
     const response = await server.handle({ v: 1, id: `req_${++counter}`, method, params });
@@ -96,6 +101,7 @@ async function start(): Promise<Running> {
     targetServer,
     sourceDb,
     targetDb,
+    ledgerPath,
     call,
     targetConfig: splitAddress(targetServer.getServerConn()),
   };
@@ -117,6 +123,48 @@ function config(address: { host: string; port: number }) {
     sslMode: 'disable',
     applicationName: 'sequelflow-test',
   };
+}
+
+async function applyOneUpdate(fx: Running): Promise<{
+  planId: string;
+  applied: { xid?: string; applied: { updates: number; total: number } };
+}> {
+  const sourceConfig = splitAddress(fx.sourceServer.getServerConn());
+  await fx.call('connection.open', {
+    connectionId: 'src',
+    purpose: 'source',
+    config: config(sourceConfig),
+    password: '',
+  });
+  await fx.call('sandbox.create', {
+    sandboxId: 'sbx_1',
+    sourceConnectionId: 'src',
+    options: { dataMode: 'all', acknowledgeFullData: true },
+  });
+  const update = (await fx.call('sandbox.execute', {
+    sandboxId: 'sbx_1',
+    contextId: 'ctx',
+    sql: "update app.users set name = name || '!' where email is not null",
+    explicitRun: true,
+  })) as { id: string };
+  await fx.call('connection.open', {
+    connectionId: 'tgt',
+    purpose: 'target',
+    config: config(fx.targetConfig),
+    password: '',
+  });
+  const plan = (await fx.call('promotion.plan', {
+    sandboxId: 'sbx_1',
+    targetConnectionId: 'tgt',
+    executionIds: [update.id],
+  })) as { id: string; eligible: boolean; blockers: string[] };
+  if (!plan.eligible) throw new Error(plan.blockers.join(' '));
+  const applied = (await fx.call('promotion.apply', {
+    sandboxId: 'sbx_1',
+    targetConnectionId: 'tgt',
+    planId: plan.id,
+  })) as { xid?: string; applied: { updates: number; total: number } };
+  return { planId: plan.id, applied };
 }
 
 describe('agent protocol against PostgreSQL wire protocol', () => {
@@ -395,5 +443,142 @@ describe('agent protocol against PostgreSQL wire protocol', () => {
       'select name from app.users order by id',
     );
     expect(names.rows.map((row) => row.name)).toEqual(['Ada!', 'Grace!']);
+  }, 90_000);
+
+  it('records a durable ledger entry and reports committed status from a new agent instance', async () => {
+    const fx = await start();
+    const { planId, applied } = await applyOneUpdate(fx);
+    expect(applied.xid).toMatch(/^\d+$/);
+    expect(applied.applied).toMatchObject({ updates: 2, total: 2 });
+
+    const status = (await fx.call('promotion.status', { planId })) as {
+      status: string;
+      resolvedAgainstTarget: boolean;
+      xid: string;
+      summary: { updates: number; total: number };
+    };
+    expect(status).toMatchObject({
+      status: 'committed',
+      resolvedAgainstTarget: false,
+      xid: applied.xid,
+    });
+    expect(status.summary).toMatchObject({ updates: 2, total: 2 });
+
+    // A fresh agent process instance reads the same ledger file.
+    const restarted = new AgentServer({ workerPath, ledgerPath: fx.ledgerPath });
+    try {
+      const again = await restarted.handle({
+        v: 1,
+        id: 'r1',
+        method: 'promotion.status',
+        params: { planId },
+      });
+      expect(again.result).toMatchObject({ status: 'committed', resolvedAgainstTarget: false });
+    } finally {
+      await restarted.dispose();
+    }
+
+    const missing = (await fx.call('promotion.status', {
+      planId: 'plan_that_was_never_applied',
+    })) as { status: string };
+    expect(missing.status).toBe('not-found');
+  }, 90_000);
+
+  it('resolves an unconfirmed attempt against the target transaction log', async () => {
+    const fx = await start();
+    const { planId, applied } = await applyOneUpdate(fx);
+
+    // Simulate a crash after COMMIT but before the local "committed" append:
+    // the last durable snapshot for this plan becomes `applying`, with the xid
+    // the apply transaction recorded before any row write.
+    const text = await readFile(fx.ledgerPath, 'utf8');
+    const record = JSON.parse(text.trim().split('\n').at(-1) ?? '{}') as Record<string, unknown>;
+    expect(record.planId).toBe(planId);
+    record.status = 'pending';
+    record.resolvedAgainstTarget = false;
+    delete record.finishedAt;
+    delete record.resolvedAt;
+    await appendFile(fx.ledgerPath, `${JSON.stringify(record)}\n`, 'utf8');
+
+    // The PGlite socket server accepts one client at a time. Stop the first
+    // agent and its target connection before the restarted agent reconnects.
+    await fx.server.dispose();
+
+    const restarted = new AgentServer({ workerPath, ledgerPath: fx.ledgerPath });
+    try {
+      await restarted.handle({
+        v: 1,
+        id: 'r1',
+        method: 'connection.open',
+        params: {
+          connectionId: 'tgt2',
+          purpose: 'target',
+          config: config(fx.targetConfig),
+          password: '',
+        },
+      });
+      const response = await restarted.handle({
+        v: 1,
+        id: 'r2',
+        method: 'promotion.status',
+        params: { planId, targetConnectionId: 'tgt2' },
+      });
+      expect(response.result).toMatchObject({
+        status: 'resolved-committed',
+        resolvedAgainstTarget: true,
+        xid: applied.xid,
+      });
+    } finally {
+      await restarted.dispose();
+    }
+  }, 90_000);
+
+  it('refuses to apply when the attempt cannot be recorded durably', async () => {
+    const fx = await start();
+    const sourceConfig = splitAddress(fx.sourceServer.getServerConn());
+    await fx.call('connection.open', {
+      connectionId: 'src',
+      purpose: 'source',
+      config: config(sourceConfig),
+      password: '',
+    });
+    await fx.call('sandbox.create', {
+      sandboxId: 'sbx_1',
+      sourceConnectionId: 'src',
+      options: { dataMode: 'all', acknowledgeFullData: true },
+    });
+    const update = (await fx.call('sandbox.execute', {
+      sandboxId: 'sbx_1',
+      contextId: 'ctx',
+      sql: "update app.users set name = name || '!' where email is not null",
+      explicitRun: true,
+    })) as { id: string };
+    await fx.call('connection.open', {
+      connectionId: 'tgt',
+      purpose: 'target',
+      config: config(fx.targetConfig),
+      password: '',
+    });
+    const plan = (await fx.call('promotion.plan', {
+      sandboxId: 'sbx_1',
+      targetConnectionId: 'tgt',
+      executionIds: [update.id],
+    })) as { id: string; eligible: boolean };
+
+    await mkdir(path.dirname(fx.ledgerPath), { recursive: true });
+    await writeFile(fx.ledgerPath, 'not-json\n', 'utf8');
+
+    await expect(
+      fx.call('promotion.apply', {
+        sandboxId: 'sbx_1',
+        targetConnectionId: 'tgt',
+        planId: plan.id,
+      }),
+    ).rejects.toMatchObject({ code: 'LEDGER_UNAVAILABLE' });
+
+    const rows = await fx.targetDb.query<{ name: string }>(
+      'select name from app.users order by id',
+    );
+    expect(rows.rows.map((row) => row.name)).toEqual(['Ada', 'Grace']);
   }, 90_000);
 });

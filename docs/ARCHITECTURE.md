@@ -32,6 +32,7 @@ Local agent child process (Node, ELECTRON_RUN_AS_NODE)
   src/agent/promotion/plan.ts       eligibility, ordering, SQL step generation
   src/agent/promotion/coverage.ts   statement retention, selector derivation, coverage checks
   src/agent/promotion/apply.ts      transactional, re-verified apply
+  src/agent/promotion/ledger.ts     durable attempt ledger, transaction-outcome resolution
   src/protocol/agent.ts             versioned Zod IPC schemas, provider descriptor
   src/protocol/lines.ts             bounded line reader + bounded message encoder
 
@@ -79,6 +80,7 @@ Methods (protocol v1):
 | `sandbox.refresh` / `sandbox.reset` / `sandbox.destroy` | Sandbox lifecycle                                             |
 | `promotion.plan`                                        | Build and store a plan from selected executions               |
 | `promotion.apply`                                       | Apply a stored plan by ID                                     |
+| `promotion.status`                                      | Resolve a recorded attempt, optionally via the target xid     |
 | `cancel`                                                | Cancel the in-flight sandbox execution                        |
 | `shutdown`                                              | Dispose sessions and sandboxes                                |
 
@@ -147,13 +149,17 @@ same twelve checks through any provider, including exact `bigint`/`numeric` scal
    `DELETE` → `UPDATE` → `INSERT` steps, computes a digest (including the coverage requirements), sets a
    15-minute expiry, binds the plan to the target endpoint identity, and stores the plan in the agent.
 1. `promotion.apply` accepts only `planId`. It verifies the digest, expiry, target identity, and
-   fingerprints, locks every affected table plus every relation a coverage selector reads in
-   deterministic order with `SHARE ROW EXCLUSIVE`, and re-introspects the target. Inside one target
-   transaction it re-runs each selector and requires the selected primary keys (or `INSERT ... SELECT`
-   rows) to equal the plan, failing with `PLAN_COVERAGE_MISMATCH` before any write. It then applies
-   steps with parameter binding, verifies affected-row counts and before-images, re-checks
-   triggers/rules/RLS per table, advances owned sequences, re-introspects before commit, and commits.
-   Any error rolls back.
+   fingerprints, then writes and fsyncs a `pending` record to a local append-only ledger before the
+   target is touched. Inside the transaction it assigns and records `pg_current_xact_id()`, locks every
+   affected table plus every relation a coverage selector reads in deterministic order with
+   `SHARE ROW EXCLUSIVE`, and re-introspects the target. It re-runs each selector and requires the
+   selected primary keys (or `INSERT ... SELECT` rows) to equal the plan, failing with
+   `PLAN_COVERAGE_MISMATCH` before any write. It then applies steps with parameter binding, verifies
+   affected-row counts and before-images, re-checks triggers/rules/RLS per table, advances owned
+   sequences, re-introspects before commit, and commits. The ledger is then marked `committed`. Any
+   error rolls back and is recorded as a rollback; a lost connection during `COMMIT` is recorded as
+   unknown and can be resolved by `promotion.status` through `pg_xact_status` after verifying the
+   target identity. The ledger never contains SQL, parameter values, or credentials.
 1. A connection-level failure during `COMMIT` becomes `COMMIT_OUTCOME_UNKNOWN`; the plan is retained
    but cannot be replayed. Otherwise the plan is marked applied and removed. Plans are single-use.
 

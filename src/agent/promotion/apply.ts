@@ -29,6 +29,8 @@ export type PromotionErrorCode =
   | 'DUPLICATE_KEY'
   | 'SEQUENCE_UNSAFE'
   | 'COMMIT_OUTCOME_UNKNOWN'
+  | 'LEDGER_UNAVAILABLE'
+  | 'PLAN_ALREADY_ATTEMPTED'
   | 'UNKNOWN_TABLE';
 
 export class PromotionError extends Error {
@@ -46,6 +48,18 @@ export interface PromotionApplyContext {
   readonly lockTimeoutMs?: number;
   /** Identity of the endpoint the caller intends to modify. */
   readonly targetIdentity?: string;
+  /**
+   * Called once the plan is known usable and before the target transaction
+   * starts. A durable attempt record must exist before any write, so a failure
+   * here stops the promotion with nothing applied.
+   */
+  readonly onAttempt?: () => Promise<void>;
+  /**
+   * Called inside the apply transaction as soon as its transaction id is known,
+   * before any row change. If this cannot be recorded durably, the transaction
+   * is rolled back so an unknown outcome can still be resolved later.
+   */
+  readonly onTransactionId?: (xid: string) => Promise<void>;
 }
 
 export async function applyPromotion(
@@ -55,6 +69,9 @@ export async function applyPromotion(
   context: PromotionApplyContext = {},
 ): Promise<PromotionApplyResult> {
   assertPlanUsable(plan, options, context);
+  // The durable attempt record is written before the transaction begins. If it
+  // cannot be written, no target work happens at all.
+  await context.onAttempt?.();
   const started = Date.now();
   try {
     return await executor.transaction(async (tx) => {
@@ -70,6 +87,21 @@ export async function applyPromotion(
         'idle_in_transaction_session_timeout',
         '60000ms',
       ]);
+
+      // Assign and record the transaction id before any lock or row write. If
+      // the connection is lost during COMMIT, promotion.status can ask the
+      // target's transaction log what happened to this exact transaction.
+      const xid = await assignTransactionId(tx);
+      if (context.onTransactionId) {
+        try {
+          await context.onTransactionId(xid);
+        } catch {
+          throw new PromotionError(
+            'LEDGER_UNAVAILABLE',
+            'SequelFlow could not record the target transaction id, so the transaction was rolled back before any row change.',
+          );
+        }
+      }
 
       // Lock every affected relation in a deterministic order. SHARE ROW
       // EXCLUSIVE conflicts with concurrent INSERT/UPDATE/DELETE and with DDL,
@@ -150,6 +182,7 @@ export async function applyPromotion(
         durationMs: Date.now() - started,
         warnings,
         commitOutcome: 'committed' as const,
+        xid,
         sequenceAdjustments,
       };
     });
@@ -206,6 +239,20 @@ function assertPlanUsable(
       'The promotion plan was generated against a different schema fingerprint. Nothing was applied.',
     );
   }
+}
+
+async function assignTransactionId(tx: SqlTransaction): Promise<string> {
+  try {
+    const result = await tx.query<{ xid: string }>('SELECT pg_current_xact_id()::text AS xid');
+    const xid = result.rows[0]?.xid;
+    if (typeof xid === 'string' && /^\d{1,32}$/.test(xid)) return xid;
+  } catch {
+    // Fall through to the explicit failure below.
+  }
+  throw new PromotionError(
+    'LEDGER_UNAVAILABLE',
+    'The target did not provide a transaction id, so this promotion could not be recorded durably. Nothing was applied.',
+  );
 }
 
 async function lockAffectedTables(tx: SqlTransaction, plan: PromotionPlan): Promise<void> {

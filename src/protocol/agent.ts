@@ -401,6 +401,10 @@ const promotionApplyResultSchema = z.object({
   durationMs: z.number().int().min(0),
   warnings: z.array(z.string()),
   commitOutcome: z.literal('committed'),
+  /** Target transaction id; used to resolve an uncertain commit via status. */
+  xid: z.string().min(1).max(32).optional(),
+  /** False when the promotion committed but the local ledger write failed. */
+  ledgerRecorded: z.boolean().optional(),
   sequenceAdjustments: z.array(
     z.object({
       schema: z.string(),
@@ -408,6 +412,31 @@ const promotionApplyResultSchema = z.object({
       value: z.string(),
     }),
   ),
+});
+
+const promotionStatusResultSchema = z.object({
+  planId: z.string().min(1).max(200),
+  status: z.enum([
+    'pending',
+    'committed',
+    'aborted',
+    'unknown',
+    'resolved-committed',
+    'resolved-aborted',
+    'not-found',
+  ]),
+  /** True only when the target transaction log confirmed the outcome. */
+  resolvedAgainstTarget: z.boolean(),
+  xid: z.string().max(32).optional(),
+  targetIdentity: z.string().max(128).optional(),
+  sandboxId: z.string().max(200).optional(),
+  startedAt: z.string().max(100).optional(),
+  updatedAt: z.string().max(100).optional(),
+  finishedAt: z.string().max(100).optional(),
+  resolvedAt: z.string().max(100).optional(),
+  errorCode: z.string().max(100).optional(),
+  summary: promotionSummarySchema.optional(),
+  message: z.string().max(2000),
 });
 
 /**
@@ -461,6 +490,7 @@ export const methodResultSchemas = {
   'sandbox.destroy': z.object({ destroyed: z.literal(true) }),
   'promotion.plan': promotionPlanSchema,
   'promotion.apply': promotionApplyResultSchema,
+  'promotion.status': promotionStatusResultSchema,
   cancel: z.object({
     cancelled: z.boolean(),
     sandboxId: z.string().optional(),
@@ -551,6 +581,12 @@ export const methodSchemas = {
       sandboxId: idSchema,
       targetConnectionId: idSchema,
       planId: idSchema,
+    })
+    .strict(),
+  'promotion.status': z
+    .object({
+      planId: idSchema,
+      targetConnectionId: idSchema.optional(),
     })
     .strict(),
   cancel: z.object({ requestId: idSchema }).strict(),

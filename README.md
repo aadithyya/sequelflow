@@ -93,7 +93,9 @@ the Marketplace publisher ID you control, and review [docs/STATUS.md](docs/STATU
    plan-time coverage check: SequelFlow re-runs a read-only selector derived from each statement and
    reports `missing`/`extra` rows if the target no longer matches the reviewed change set.
 7. **Apply.** Applying consumes the plan, advances owned sequences for inserts, and removes the plan so
-   it cannot be replayed.
+   it cannot be replayed. Every attempt is recorded in a durable local ledger before the target is
+   touched; if the commit outcome is ever unknown, `promotion.status` can confirm it against the
+   target's transaction log instead of guessing.
 
 ## What can be promoted
 

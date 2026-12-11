@@ -96,5 +96,7 @@ export interface PromotionApplyResult {
   readonly durationMs: number;
   readonly warnings: readonly string[];
   readonly commitOutcome: 'committed';
+  /** Target transaction id assigned to the apply transaction. */
+  readonly xid: string;
   readonly sequenceAdjustments: readonly SequenceAdjustment[];
 }

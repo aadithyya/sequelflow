@@ -35,6 +35,8 @@ interface Pending {
 
 export interface AgentClientOptions {
   readonly agentPath: string;
+  /** Durable promotion ledger path passed to the agent process. */
+  readonly ledgerPath?: string;
   readonly onExit?: (message: string) => void;
 }
 
@@ -69,7 +71,11 @@ export class AgentClient {
     if (this.starting) return this.starting;
     this.starting = new Promise<void>((resolve, reject) => {
       const child = spawn(process.execPath, [this.options.agentPath], {
-        env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+        env: {
+          ...process.env,
+          ELECTRON_RUN_AS_NODE: '1',
+          ...(this.options.ledgerPath ? { SEQUELFLOW_LEDGER_PATH: this.options.ledgerPath } : {}),
+        },
         stdio: ['pipe', 'pipe', 'pipe'],
         windowsHide: true,
       });

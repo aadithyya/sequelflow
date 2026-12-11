@@ -237,6 +237,25 @@ Initial pre-release.
 - The selector is deparsed from the validated AST with `pgsql-deparser` (pinned 18.5.9), parsed again,
   and run through the same policy engine as user SQL.
 
+### Added (Milestone 14)
+
+- **Promotion attempts are durable.** Before the target transaction starts, the agent writes and
+  fsyncs a `pending` record to a local append-only JSON Lines ledger
+  (`<globalStorage>/promotion-ledger.jsonl`, overridable with `SEQUELFLOW_LEDGER_PATH`). The apply
+  transaction records its `pg_current_xact_id()` before any lock or row write, and the outcome is
+  recorded as committed or rolled back. The ledger stores identifiers, hashes, and counts only.
+- **`promotion.status` resolves an interrupted attempt.** Given a plan id and, when needed, the target
+  connection, it returns `pending`, `committed`, `aborted`, `unknown`, `resolved-committed`,
+  `resolved-aborted`, or `not-found`. A `pending`/`unknown` entry is resolved with `pg_xact_status(xid8)` only when the target identity
+  matches the one recorded at attempt time; errors and mismatches stay `unknown`, never a rollback.
+- **A second attempt is refused while one is active, committed, or unresolved**
+  (`PLAN_ALREADY_ATTEMPTED`), closing a concurrent-apply race. A recorded rollback still allows a
+  retry.
+- **Fail closed:** an unwritable or corrupt ledger stops the apply before the target is touched. A
+  committed promotion whose local finish write fails is still reported as success, with
+  `ledgerRecorded: false`, the transaction id, and a warning.
+- `promotion.apply` results now include `xid` and `ledgerRecorded`.
+
 ### Known limitations
 
 See [docs/LIMITATIONS.md](docs/LIMITATIONS.md). Notable: no Docker sandbox, no schema promotion, no

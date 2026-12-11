@@ -12,6 +12,7 @@ export function activate(context: vscode.ExtensionContext): void {
   const agentPath = path.join(context.extensionPath, 'dist', 'agent.js');
   agent = new AgentClient({
     agentPath,
+    ledgerPath: path.join(context.globalStorageUri.fsPath, 'promotion-ledger.jsonl'),
     onExit: (message) => controller?.handleAgentExit(message),
   });
   controller = new SequelFlowController(context, agent, profileStore);

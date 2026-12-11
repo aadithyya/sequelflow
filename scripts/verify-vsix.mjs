@@ -88,7 +88,13 @@ function addressConfig(address) {
 const config = addressConfig(socket.getServerConn());
 const targetConfig = addressConfig(targetSocket.getServerConn());
 
-const child = spawn(process.execPath, [agentPath], { stdio: ['pipe', 'pipe', 'pipe'] });
+const child = spawn(process.execPath, [agentPath], {
+  stdio: ['pipe', 'pipe', 'pipe'],
+  env: {
+    ...process.env,
+    SEQUELFLOW_LEDGER_PATH: path.join(extractDir, 'promotion-ledger.jsonl'),
+  },
+});
 const reader = createInterface({ input: child.stdout, crlfDelay: Infinity });
 let counter = 0;
 let maxLineBytes = 0;
@@ -356,6 +362,20 @@ try {
     planId: plan.id,
   });
   assert(applied.applied.total === 1, 'packaged agent did not apply the planned change');
+  assert(
+    typeof applied.xid === 'string' && applied.xid.length > 0,
+    'apply did not report a transaction id',
+  );
+  assert(
+    applied.ledgerRecorded === true,
+    'apply did not record the attempt in the promotion ledger',
+  );
+  const status = await call('promotion.status', { planId: plan.id });
+  assert(
+    status.status === 'committed' && status.resolvedAgainstTarget === false,
+    `promotion.status did not report a recorded commit: ${status.status}`,
+  );
+  assert(status.xid === applied.xid, 'promotion.status reported a different transaction id');
   const targetRows = await targetDb.query('select name from app.users where id = 1');
   assert(targetRows.rows[0]?.name === 'Augusta', 'promotion did not reach the target database');
   let replayBlocked = false;

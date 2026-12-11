@@ -146,10 +146,25 @@ Plan integrity:
 
 Commit outcomes:
 
-- A server-side error during `COMMIT` is treated as a definite rollback.
+- Every attempt is written and fsynced to a local append-only ledger before the target transaction
+  starts, and the apply transaction records its `pg_current_xact_id()` before any row write.
+- A server-side error during `COMMIT` is treated as a definite rollback and recorded as such.
 - A connection-level failure during `COMMIT` (SQLSTATE class 08 or 57P01–57P03, or a lost connection)
-  is reported as `COMMIT_OUTCOME_UNKNOWN`. The agent keeps the plan but blocks any replay; reconnect
-  and inspect the target, then generate a new review.
+  is reported as `COMMIT_OUTCOME_UNKNOWN`. The agent keeps the plan but blocks any replay;
+  `promotion.status` can then ask the recorded target (`pg_xact_status`) whether that transaction
+  committed. The ledger is local and never stores SQL or parameter values.
+
+Durable ledger limits:
+
+- The ledger lives on the agent machine at `<globalStorage>/promotion-ledger.jsonl` (or
+  `SEQUELFLOW_LEDGER_PATH` / `~/.sequelflow/`). It is not a distributed audit log and cannot answer
+  "who promoted what" across machines.
+- One agent process per ledger file is assumed. Appends are atomic and fsynced, but no cross-process
+  lock protects the tail-repair step; do not point two concurrently applying agents at one file.
+- `pg_current_xact_id()` and `pg_xact_status(xid8)` require PostgreSQL 13 or newer. Older targets block
+  promotion rather than applying without a resolvable transaction id.
+- The ledger refuses new attempts above 64 MiB instead of deleting history; archival is manual.
+- `promotion.status` is implemented in the agent protocol but is not yet shown in the webview.
 
 Sequence advancement:
 
@@ -215,6 +230,9 @@ These are areas that have **not** been verified in the development environment:
   collation, `TimeZone`, and driver value shapes have not been observed; those differences are exactly
   what the coverage check is intended to catch, so a native run may surface new false or true
   mismatches.
+- **Commit-loss recovery was verified only by simulation.** `test/agent-e2e.test.ts` rewrites the last
+  ledger snapshot to `pending` and resolves it through `pg_xact_status` on PGlite. A real lost `COMMIT`
+  on a native server, and the server's handling of very old or future xids, were not observed.
 - **No VS Code binary or Extension Development Host was available.** Activation, command wiring,
   webview rendering, CSP behavior, and `SecretStorage` interactions are typechecked and bundled but
   not exercised in a running editor.
@@ -224,8 +242,9 @@ See [STATUS.md](STATUS.md) for the exact matrix, [MILESTONE-1.md](MILESTONE-1.md
 acceptance report, [MILESTONE-2.md](MILESTONE-2.md) for provider fidelity and conformance evidence, and
 [MILESTONE-3.md](MILESTONE-3.md) for response-contract evidence, and
 [MILESTONE-9.md](MILESTONE-9.md) for exact numeric capture,
-[MILESTONE-10.md](MILESTONE-10.md) for exact numeric arrays, and
-[MILESTONE-13.md](MILESTONE-13.md) for plan coverage and partial snapshots.
+[MILESTONE-10.md](MILESTONE-10.md) for exact numeric arrays,
+[MILESTONE-13.md](MILESTONE-13.md) for plan coverage and partial snapshots, and
+[MILESTONE-14.md](MILESTONE-14.md) for the durable promotion ledger and commit-status resolution.
 
 ## Operational
 
