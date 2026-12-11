@@ -89,7 +89,9 @@ the Marketplace publisher ID you control, and review [docs/STATUS.md](docs/STATU
 5. **Review captured changes.** The workbench shows the operation, table, row key, and a before/after
    diff per change.
 6. **Review a promotion.** Select one or more captured executions, pick a target profile, and generate
-   a plan. The plan lists blockers and warnings before anything touches the target.
+   a plan. The plan lists blockers and warnings before anything touches the target, including a
+   plan-time coverage check: SequelFlow re-runs a read-only selector derived from each statement and
+   reports `missing`/`extra` rows if the target no longer matches the reviewed change set.
 7. **Apply.** Applying consumes the plan, advances owned sequences for inserts, and removes the plan so
    it cannot be replayed.
 
@@ -99,7 +101,13 @@ Promotion is deliberately narrow in this release:
 
 - `INSERT`, `UPDATE`, and `DELETE` against existing tables.
 - Writes whose target rows can be identified by a primary key and whose captured changes are complete.
+- Plans whose coverage selector selects exactly the planned rows on the target, checked at plan time and
+  again inside the apply transaction after locking.
 - Columns that are not part of a primary key, unique constraint, or referenced foreign-key key.
+
+A snapshot that hits a row, byte, per-row-byte, or duration limit is reported as `partial` instead of
+silently truncating. Promotion from a partial snapshot is allowed only when the coverage check proves the
+reviewed statement still affects exactly the captured rows.
 
 Promotion is blocked for schema changes, `MERGE`, data-modifying CTEs, statements that write through
 more than one mutation, function calls with unverified side effects, destructive operations, cascading

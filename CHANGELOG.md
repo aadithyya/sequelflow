@@ -219,6 +219,24 @@ Initial pre-release.
   a caller that raises both to 12 MiB can still produce a reply above 16 MiB; `MESSAGE_TOO_LARGE` remains
   the answer, proven at the process boundary and through the packaged VSIX.
 
+### Added (Milestone 13)
+
+- **Plans now prove they contain every affected row.** Each captured execution retains its parsed
+  statement (AST and deparsed SQL, in agent memory only). A read-only coverage selector is derived from
+  the AST: `UPDATE`/`DELETE` become `SELECT <pk> FROM ... WHERE ...`; `INSERT ... SELECT` is re-run and
+  compared as a row multiset; `INSERT ... VALUES` needs no selector. `ON CONFLICT`, `WHERE CURRENT OF`,
+  `SELECT INTO`, and other non-derivable shapes are blocked with a named reason.
+- **Coverage is checked twice.** `promotion.plan` runs it read-only against the target and reports
+  `missing`/`extra` counts as a blocker. `promotion.apply` re-runs it after locking with
+  `SHARE ROW EXCLUSIVE` and rolls back with `PLAN_COVERAGE_MISMATCH` before the first write. The lock set
+  includes every relation a selector reads, so `INSERT ... SELECT` sources cannot drift mid-apply.
+- **Limited snapshots are explicitly partial.** Hitting the row, byte, per-row-byte, or duration limit no
+  longer aborts the snapshot. The artifact, `sandbox.create` result, UI, and plan warnings mark
+  `partial` with reasons, and promotion is gated by the coverage check instead of assuming the copy was
+  complete.
+- The selector is deparsed from the validated AST with `pgsql-deparser` (pinned 18.5.9), parsed again,
+  and run through the same policy engine as user SQL.
+
 ### Known limitations
 
 See [docs/LIMITATIONS.md](docs/LIMITATIONS.md). Notable: no Docker sandbox, no schema promotion, no

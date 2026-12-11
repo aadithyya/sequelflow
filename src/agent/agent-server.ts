@@ -20,6 +20,13 @@ import type { SandboxProvider, SandboxSession } from './sandbox/provider';
 import { PgliteSandboxProvider, SandboxProviderError } from './sandbox/provider';
 import { buildPromotionPlan } from './promotion/plan';
 import { applyPromotion, PromotionError } from './promotion/apply';
+import {
+  deriveCoverage,
+  normalizeStatement,
+  verifyCoverage,
+  type CapturedStatement,
+  type CoverageEntry,
+} from './promotion/coverage';
 import type { PromotionPlan } from './promotion/types';
 
 const AGENT_VERSION = '0.1.0';
@@ -34,6 +41,8 @@ interface StoredExecution {
   readonly truncated: boolean;
   readonly schemaChanged: boolean;
   readonly createdAt: string;
+  /** The parsed statement this change set came from, retained in memory only. */
+  readonly statement: CapturedStatement;
 }
 
 interface SandboxRecord {
@@ -249,6 +258,8 @@ export class AgentServer {
           capturedAt: artifact.capturedAt,
           dataMode: artifact.dataMode,
           rowCount: artifact.rowCount,
+          partial: artifact.partial,
+          partialReasons: [...artifact.partialReasons],
         },
         includedDataTables: artifact.includedDataTables,
       };
@@ -307,7 +318,11 @@ export class AgentServer {
       });
 
       if (result.changes.length > 0) {
-        const retained = this.rememberExecution(sandbox, result, policy.allowedForPromotion);
+        const retained = this.rememberExecution(sandbox, result, policy.allowedForPromotion, {
+          sql: p.sql,
+          normalizedSql: normalizeStatement(statement.ast, statement.text),
+          ast: statement.ast,
+        });
         if (!retained) {
           return {
             ...result,
@@ -328,6 +343,7 @@ export class AgentServer {
     sandbox: SandboxRecord,
     result: SandboxExecutionResult,
     executionPromotable: boolean,
+    statement: CapturedStatement,
   ): boolean {
     while (
       sandbox.executions.size >= MAX_STORED_EXECUTIONS ||
@@ -348,6 +364,7 @@ export class AgentServer {
       truncated: result.changesTruncated,
       schemaChanged: result.schemaChanged,
       createdAt: new Date().toISOString(),
+      statement,
     });
     sandbox.storedChanges += result.changes.length;
     return true;
@@ -411,6 +428,61 @@ export class AgentServer {
       }
       executions.push(stored);
     }
+
+    const coverage: CoverageEntry[] = [];
+    const coverageBlockers: string[] = [];
+    for (const execution of executions) {
+      const derived = deriveCoverage({
+        executionId: execution.id,
+        statement: execution.statement,
+        changes: execution.changes,
+        tables: targetSchema.tables,
+        userTypes: targetSchema.userTypes,
+      });
+      if (!derived.ok) {
+        coverageBlockers.push(derived.reason);
+        continue;
+      }
+      coverage.push(derived.entry);
+      const requirement = derived.entry.requirement;
+      if (!requirement) continue;
+      // The generated selector is deparsed from the validated AST, then run
+      // through the same policy engine as user SQL. A selector that the policy
+      // will not run in the sandbox cannot be used to prove coverage.
+      const selectorAnalysis = await analyzeSql(this.parser, requirement.sql);
+      const selector = selectorAnalysis.statements[0];
+      if (
+        !selectorAnalysis.execution.eligible ||
+        selectorAnalysis.statements.length !== 1 ||
+        selector?.nodeType !== 'SelectStmt' ||
+        !selector.policy.allowedInSandbox
+      ) {
+        coverageBlockers.push(
+          `Execution ${execution.id}: the generated coverage selector was rejected by the SQL policy, so the plan cannot be proven complete.`,
+        );
+      }
+    }
+
+    if (coverageBlockers.length === 0 && coverage.length > 0) {
+      // Plan-time check: read-only, outside the apply transaction, so a user
+      // sees drift before confirming. The authoritative check runs again
+      // inside the apply transaction after locking.
+      try {
+        const checked = await target.executor.transaction((tx) => verifyCoverage(tx, coverage), {
+          readOnly: true,
+        });
+        for (const mismatch of checked.mismatches) {
+          coverageBlockers.push(
+            `Execution ${mismatch.executionId}: the target currently affects a different row set than the sandbox captured (missing ${mismatch.missing}, extra ${mismatch.extra}). Promotion is blocked until the sandbox and target match.`,
+          );
+        }
+      } catch {
+        coverageBlockers.push(
+          'The target coverage check could not be completed. Promotion is blocked because the plan cannot be proven complete.',
+        );
+      }
+    }
+
     const plan = buildPromotionPlan({
       sandboxId: p.sandboxId,
       sourceFingerprint: sandbox.artifact.source.fingerprint,
@@ -423,6 +495,9 @@ export class AgentServer {
       changeSetTruncated: executions.some((execution) => execution.truncated),
       schemaChanged: executions.some((execution) => execution.schemaChanged),
       executionPromotable: executions.every((execution) => execution.executionPromotable),
+      coverage,
+      coverageBlockers,
+      sandboxPartial: sandbox.artifact.partial,
     });
     this.plans.set(plan.id, {
       plan,

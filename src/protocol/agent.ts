@@ -116,6 +116,27 @@ export const promotionStepSchema = z.object({
   changedColumns: z.array(z.string().max(255)).max(1000),
 });
 
+export const promotionCoverageSchema = z.object({
+  executionId: z.string().min(1).max(200),
+  kind: z.enum(['insert-values', 'selector', 'insert-select']),
+  requirement: z
+    .object({
+      executionId: z.string().min(1).max(200),
+      kind: z.enum(['selector', 'insert-select']),
+      sql: z.string().min(1).max(1_000_000),
+      schema: z.string().min(1).max(255),
+      table: z.string().min(1).max(255),
+      lockTables: z.array(z.string().max(600)).max(10_000),
+      primaryKey: z.array(z.string().max(255)).max(100),
+      primaryKeyTypes: z.array(z.string().max(255)).max(100),
+      expectedKeys: z.array(z.string().max(10_000)).max(100_000),
+      columns: z.array(z.string().max(255)).max(1000),
+      columnTypes: z.array(z.string().max(255)).max(1000),
+      expectedRows: z.array(z.string().max(100_000)).max(100_000),
+    })
+    .optional(),
+});
+
 export const promotionPlanSchema = z.object({
   version: z.literal(1),
   id: z.string().min(1).max(200),
@@ -127,6 +148,7 @@ export const promotionPlanSchema = z.object({
   targetIdentity: z.string().min(1).max(128),
   digest: z.string().regex(/^[a-f0-9]{64}$/),
   steps: z.array(promotionStepSchema).max(10_000),
+  coverage: z.array(promotionCoverageSchema).max(10_000),
   blockers: z.array(z.string().max(4000)).max(1000),
   warnings: z.array(z.string().max(4000)).max(1000),
   summary: z.object({
@@ -361,6 +383,8 @@ const sandboxSnapshotSchema = z.object({
   capturedAt: z.string().min(1),
   dataMode: z.enum(['none', 'selected', 'all']),
   rowCount: z.number().int().min(0),
+  partial: z.boolean(),
+  partialReasons: z.array(z.string()),
 });
 
 const promotionSummarySchema = z.object({

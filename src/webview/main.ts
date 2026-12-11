@@ -331,8 +331,21 @@ function renderSandbox(): HTMLElement {
     stat('Rows copied', String(sandbox.rowCount)),
     stat('Data mode', sandbox.dataMode),
     stat('Schema match', sandbox.schemaMatchesSource ? 'yes' : 'no'),
+    stat('Data complete', sandbox.partial ? 'no' : 'yes'),
   );
   section.append(stats);
+  if (sandbox.partial) {
+    section.append(
+      el(
+        'p',
+        'warning',
+        'Sandbox data is partial because a copy limit stopped the snapshot. Promotion is allowed only when SequelFlow can prove the statement affects exactly the reviewed rows on the target.',
+      ),
+    );
+    for (const reason of sandbox.partialReasons.slice(0, 8)) {
+      section.append(el('p', 'warning', reason));
+    }
+  }
   if (!sandbox.schemaMatchesSource) {
     section.append(
       el(

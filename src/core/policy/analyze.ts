@@ -72,6 +72,8 @@ export interface StatementAnalysis {
   readonly startOffset: number;
   readonly endOffset: number;
   readonly range: SourceRange;
+  /** Raw libpg-query node, retained in-process for selector derivation. */
+  readonly ast: unknown;
   readonly facts: StatementFacts;
   readonly policy: PolicyDecision;
 }
@@ -708,6 +710,7 @@ function analyzeStatement(
       start: positionAt(sql, statement.startOffset),
       end: positionAt(sql, statement.endOffset),
     },
+    ast: statement.ast,
     facts,
     policy,
   };

@@ -13,6 +13,7 @@ import type {
   SequenceAdjustment,
 } from './types';
 import { computePlanDigest } from './plan';
+import { verifyCoverage } from './coverage';
 import { bindValue, canonicalValue } from './values';
 
 export type PromotionErrorCode =
@@ -22,6 +23,7 @@ export type PromotionErrorCode =
   | 'PLAN_TARGET_MISMATCH'
   | 'INVALID_CONFIRMATION'
   | 'TARGET_DRIFT'
+  | 'PLAN_COVERAGE_MISMATCH'
   | 'STALE_ROW'
   | 'ROW_COUNT'
   | 'DUPLICATE_KEY'
@@ -91,6 +93,31 @@ export async function applyPromotion(
       const tables = new Map(
         before.tables.map((table) => [`${table.schema}.${table.name}`, table]),
       );
+      // Coverage is verified after the locks and the fingerprint check, so the
+      // target rows cannot change between the proof and the first write. This
+      // is the authoritative check; promotion.plan also runs it read-only so a
+      // mismatch is visible before the user confirms.
+      let coverage;
+      try {
+        coverage = await verifyCoverage(tx, plan.coverage);
+      } catch {
+        throw new PromotionError(
+          'PLAN_COVERAGE_MISMATCH',
+          'The plan coverage query could not be completed on the target. Nothing was applied.',
+        );
+      }
+      if (!coverage.ok) {
+        const detail = coverage.mismatches
+          .map(
+            (mismatch) =>
+              `${mismatch.executionId}: missing ${mismatch.missing}, extra ${mismatch.extra}`,
+          )
+          .join('; ');
+        throw new PromotionError(
+          'PLAN_COVERAGE_MISMATCH',
+          `The target no longer matches the rows this plan would affect (${detail}). Nothing was applied.`,
+        );
+      }
       assertSequenceSafety(before, plan);
       for (const step of plan.steps) {
         await applyStep(tx, step, tables);
@@ -182,7 +209,12 @@ function assertPlanUsable(
 }
 
 async function lockAffectedTables(tx: SqlTransaction, plan: PromotionPlan): Promise<void> {
-  const tables = [...new Set(plan.steps.map((step) => `${step.schema}.${step.table}`))].sort();
+  const tables = [
+    ...new Set([
+      ...plan.steps.map((step) => `${step.schema}.${step.table}`),
+      ...plan.coverage.flatMap((entry) => entry.requirement?.lockTables ?? []),
+    ]),
+  ].sort();
   for (const key of tables) {
     const [schema, table] = key.split('.');
     if (!schema || !table) {

@@ -30,6 +30,7 @@ Local agent child process (Node, ELECTRON_RUN_AS_NODE)
   src/agent/postgres/column-types.ts         declared type -> concrete base (capture decisions)
   src/agent/sandbox/sandbox-worker-client.ts  worker lifecycle, timeout, cancellation
   src/agent/promotion/plan.ts       eligibility, ordering, SQL step generation
+  src/agent/promotion/coverage.ts   statement retention, selector derivation, coverage checks
   src/agent/promotion/apply.ts      transactional, re-verified apply
   src/protocol/agent.ts             versioned Zod IPC schemas, provider descriptor
   src/protocol/lines.ts             bounded line reader + bounded message encoder
@@ -113,7 +114,9 @@ same twelve checks through any provider, including exact `bigint`/`numeric` scal
    attributes), extensions, and other safety-relevant objects.
 1. `buildSnapshot` reads schema, rows, and sequence state in one `REPEATABLE READ, READ ONLY`
    transaction. Data is streamed with a cursor in batches under row, total-byte, per-row-byte, and
-   duration limits. The artifact records those limits and its consistency mode.
+   duration limits. The artifact records those limits, its consistency mode, and `partial` plus the
+   reasons when a limit stopped the copy. A partial artifact is still provisioned, but its data is
+   visibly incomplete.
 1. It emits ordered DDL (`preDataSql`), bounded `INSERT`s (`data`), post-data DDL (`postDataSql`), and
    sequence resets. `preDataSql` creates user-defined enum/domain/composite types in dependency order
    before tables; range and multirange types are rejected before provisioning.
@@ -137,14 +140,20 @@ same twelve checks through any provider, including exact `bigint`/`numeric` scal
 
 1. `promotion.plan` validates every selected execution, checks source/target fingerprint equality,
    rejects key/foreign-key-column changes, cascading deletes, RLS, rules, triggers, duplicate row
-   changes, unsafe sequences, and unsupported shapes. It produces an ordered set of
-   `DELETE` → `UPDATE` → `INSERT` steps, computes a digest, sets a 15-minute expiry, binds the plan to
-   the target endpoint identity, and stores the plan in the agent.
+   changes, unsafe sequences, and unsupported shapes. For each execution it derives a read-only
+   coverage selector from the retained AST (or treats literal `INSERT ... VALUES` rows as their own
+   coverage), runs the selector through the policy engine, and executes it read-only against the target.
+   A mismatch becomes a blocker with `missing`/`extra` counts. It produces an ordered set of
+   `DELETE` → `UPDATE` → `INSERT` steps, computes a digest (including the coverage requirements), sets a
+   15-minute expiry, binds the plan to the target endpoint identity, and stores the plan in the agent.
 1. `promotion.apply` accepts only `planId`. It verifies the digest, expiry, target identity, and
-   fingerprints, locks every affected table in deterministic order, and re-introspects the target.
-   Inside one target transaction it applies steps with parameter binding, verifies affected-row counts
-   and before-images, re-checks triggers/rules/RLS per table, advances owned sequences, re-introspects
-   before commit, and commits. Any error rolls back.
+   fingerprints, locks every affected table plus every relation a coverage selector reads in
+   deterministic order with `SHARE ROW EXCLUSIVE`, and re-introspects the target. Inside one target
+   transaction it re-runs each selector and requires the selected primary keys (or `INSERT ... SELECT`
+   rows) to equal the plan, failing with `PLAN_COVERAGE_MISMATCH` before any write. It then applies
+   steps with parameter binding, verifies affected-row counts and before-images, re-checks
+   triggers/rules/RLS per table, advances owned sequences, re-introspects before commit, and commits.
+   Any error rolls back.
 1. A connection-level failure during `COMMIT` becomes `COMMIT_OUTCOME_UNKNOWN`; the plan is retained
    but cannot be replayed. Otherwise the plan is marked applied and removed. Plans are single-use.
 
@@ -152,8 +161,12 @@ same twelve checks through any provider, including exact `bigint`/`numeric` scal
 
 - **Real parser, not a tokenizer.** Policy decisions depend on the actual PostgreSQL AST, including
   nested CTEs and expressions. The AST walk is bounded; exceeding the bound blocks the statement.
-- **Fail closed.** Unknown statement families, unknown functions, and unknown operators block. A
-  missing rule is treated as unsafe.
+- **Plan coverage, not just before-images.** A plan must prove it contains every row the statement
+  would affect on the target, not only that the rows it lists are unchanged. The proof is a deparsed
+  read-only selector re-run under the same locks that block writers, so drift between the snapshot and
+  the apply is detected instead of silently leaving rows behind.
+- **Fail closed.** Unknown statement families, unknown functions, unknown operators, and statement
+  shapes that cannot be reduced to a selector block. A missing rule is treated as unsafe.
 - **Sandbox in a worker thread.** PGlite is synchronous-ish WASM; a worker lets the agent terminate a
   query that exceeds its deadline. Timeouts are enforced by worker termination, not by PostgreSQL.
 - **Agent-side plan storage.** The webview never sends target SQL. It can only reference a plan the

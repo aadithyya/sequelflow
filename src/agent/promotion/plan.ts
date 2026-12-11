@@ -77,6 +77,12 @@ export function buildPromotionPlan(input: PromotionPlanInput): PromotionPlan {
   if (input.changes.length === 0) {
     blockers.add('The change set contains no row changes.');
   }
+  for (const reason of input.coverageBlockers ?? []) blockers.add(reason);
+  if (input.sandboxPartial) {
+    warnings.add(
+      'The sandbox snapshot stopped at a data limit and is partial. Promotion is allowed only when the coverage check proves that each statement still affects exactly the reviewed rows on the target.',
+    );
+  }
 
   const seenRows = new Map<string, ChangeRecord>();
   const steps: PromotionStep[] = [];
@@ -244,6 +250,7 @@ export function buildPromotionPlan(input: PromotionPlanInput): PromotionPlan {
     targetFingerprint: input.targetFingerprint,
     targetIdentity: input.targetIdentity ?? 'unbound',
     steps: ordered,
+    coverage: input.coverage ?? [],
     blockers: blockerList,
     warnings: [...warnings],
     summary,
@@ -264,6 +271,7 @@ export function computePlanDigest(plan: Omit<PromotionPlan, 'digest'>): string {
       targetFingerprint: plan.targetFingerprint,
       targetIdentity: plan.targetIdentity,
       steps: plan.steps,
+      coverage: plan.coverage,
       blockers: plan.blockers,
       warnings: plan.warnings,
       summary: plan.summary,

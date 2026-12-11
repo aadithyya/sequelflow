@@ -1,6 +1,7 @@
 import type { JsonSafe } from '../../core/util/json';
 import type { ChangeOperation } from '../../core/changes/types';
 import type { SequenceInfo, TableInfo } from '../postgres/introspect';
+import type { CoverageEntry } from './coverage';
 
 export type PromotionStepPhase = 'delete' | 'update' | 'insert';
 
@@ -41,6 +42,12 @@ export interface PromotionPlan {
   /** Hash over the complete plan contents; detects tampering in transit/storage. */
   readonly digest: string;
   readonly steps: readonly PromotionStep[];
+  /**
+   * Per-execution proof material. A selector requirement is re-run against the
+   * target at plan time and again inside the apply transaction; the selected
+   * primary keys (or INSERT ... SELECT rows) must equal what was captured.
+   */
+  readonly coverage: readonly CoverageEntry[];
   readonly blockers: readonly string[];
   readonly warnings: readonly string[];
   readonly summary: PromotionSummary;
@@ -63,6 +70,12 @@ export interface PromotionPlanInput {
   readonly changeSetTruncated: boolean;
   readonly schemaChanged: boolean;
   readonly executionPromotable: boolean;
+  /** Coverage entries derived from the retained statements. */
+  readonly coverage?: readonly CoverageEntry[];
+  /** Statements for which no coverage selector could be derived. */
+  readonly coverageBlockers?: readonly string[];
+  /** The sandbox snapshot stopped at a data limit. */
+  readonly sandboxPartial?: boolean;
 }
 
 export interface PromotionApplyOptions {

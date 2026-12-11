@@ -323,4 +323,77 @@ describe('agent protocol against PostgreSQL wire protocol', () => {
     })) as { rows: Array<{ '?column?': number }> };
     expect(promotion.rows[0]?.['?column?']).toBe(1);
   }, 60_000);
+
+  it('blocks a drifted target at plan time and again inside apply', async () => {
+    const fx = await start();
+    const sourceConfig = splitAddress(fx.sourceServer.getServerConn());
+    await fx.call('connection.open', {
+      connectionId: 'src',
+      purpose: 'source',
+      config: config(sourceConfig),
+      password: '',
+    });
+    await fx.call('sandbox.create', {
+      sandboxId: 'sbx_1',
+      sourceConnectionId: 'src',
+      options: { dataMode: 'all', acknowledgeFullData: true },
+    });
+    const update = (await fx.call('sandbox.execute', {
+      sandboxId: 'sbx_1',
+      contextId: 'ctx',
+      sql: "update app.users set name = name || '!' where email is not null",
+      explicitRun: true,
+    })) as { id: string; changes: unknown[] };
+    expect(update.changes).toHaveLength(2);
+
+    await fx.call('connection.open', {
+      connectionId: 'tgt',
+      purpose: 'target',
+      config: config(fx.targetConfig),
+      password: '',
+    });
+
+    // A row that matches the statement now exists only on the target.
+    await fx.targetDb.exec("insert into app.users(name,email) values ('Zoe','zoe@example.com')");
+    const blocked = (await fx.call('promotion.plan', {
+      sandboxId: 'sbx_1',
+      targetConnectionId: 'tgt',
+      executionIds: [update.id],
+    })) as { eligible: boolean; blockers: string[]; coverage: Array<{ kind: string }> };
+    expect(blocked.eligible).toBe(false);
+    expect(blocked.blockers.join(' ')).toMatch(/different row set/i);
+    expect(blocked.coverage.map((entry) => entry.kind)).toEqual(['selector']);
+
+    // Restore the reviewed row set; the plan is now eligible.
+    await fx.targetDb.exec("delete from app.users where email = 'zoe@example.com'");
+    const plan = (await fx.call('promotion.plan', {
+      sandboxId: 'sbx_1',
+      targetConnectionId: 'tgt',
+      executionIds: [update.id],
+    })) as { id: string; eligible: boolean; blockers: string[] };
+    expect(plan.blockers).toEqual([]);
+    expect(plan.eligible).toBe(true);
+
+    // Drift again after planning: apply is authoritative and must refuse.
+    await fx.targetDb.exec("insert into app.users(name,email) values ('Zoe','zoe@example.com')");
+    await expect(
+      fx.call('promotion.apply', {
+        sandboxId: 'sbx_1',
+        targetConnectionId: 'tgt',
+        planId: plan.id,
+      }),
+    ).rejects.toMatchObject({ code: 'PLAN_COVERAGE_MISMATCH' });
+
+    await fx.targetDb.exec("delete from app.users where email = 'zoe@example.com'");
+    const applied = (await fx.call('promotion.apply', {
+      sandboxId: 'sbx_1',
+      targetConnectionId: 'tgt',
+      planId: plan.id,
+    })) as { applied: { total: number } };
+    expect(applied.applied.total).toBe(2);
+    const names = await fx.targetDb.query<{ name: string }>(
+      'select name from app.users order by id',
+    );
+    expect(names.rows.map((row) => row.name)).toEqual(['Ada!', 'Grace!']);
+  }, 90_000);
 });

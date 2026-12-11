@@ -257,34 +257,37 @@ describe('bounded snapshot retrieval', () => {
     expect(statements.some((sql) => /DECLARE sequelflow_snapshot_rows/i.test(sql))).toBe(true);
   });
 
-  it('stops before buffering more rows than the configured limit', async () => {
+  it('marks the snapshot partial instead of buffering more rows than the configured limit', async () => {
     const source = await database(`
       CREATE SCHEMA app;
       CREATE TABLE app.items (id integer PRIMARY KEY, value text);
       INSERT INTO app.items VALUES (1, 'one'), (2, 'two'), (3, 'three');
     `);
-    await expect(
-      buildSnapshot(
-        source,
-        { dataMode: 'all', acknowledgeFullData: true, maxRows: 2 },
-        { database: 'source', version: 'test' },
-      ),
-    ).rejects.toThrow(/row limit/i);
+    const snapshot = await buildSnapshot(
+      source,
+      { dataMode: 'all', acknowledgeFullData: true, maxRows: 2 },
+      { database: 'source', version: 'test' },
+    );
+    expect(snapshot.partial).toBe(true);
+    expect(snapshot.rowCount).toBe(2);
+    expect(snapshot.partialReasons.join(' ')).toMatch(/row limit/i);
+    expect(snapshot.warnings.join(' ')).toMatch(/partial/i);
   });
 
-  it('rejects individual rows over the per-row byte limit', async () => {
+  it('skips and flags individual rows over the per-row byte limit', async () => {
     const source = await database(`
       CREATE SCHEMA app;
       CREATE TABLE app.items (id integer PRIMARY KEY, value text);
       INSERT INTO app.items VALUES (1, repeat('x', 4096));
     `);
-    await expect(
-      buildSnapshot(
-        source,
-        { dataMode: 'all', acknowledgeFullData: true, maxRowBytes: 1024 },
-        { database: 'source', version: 'test' },
-      ),
-    ).rejects.toThrow(/per-row limit/i);
+    const snapshot = await buildSnapshot(
+      source,
+      { dataMode: 'all', acknowledgeFullData: true, maxRowBytes: 1024 },
+      { database: 'source', version: 'test' },
+    );
+    expect(snapshot.partial).toBe(true);
+    expect(snapshot.rowCount).toBe(0);
+    expect(snapshot.partialReasons.join(' ')).toMatch(/per-row limit/i);
   });
 });
 

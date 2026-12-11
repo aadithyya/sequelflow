@@ -65,6 +65,8 @@ export interface SandboxSummary {
   }[];
   readonly rowCount: number;
   readonly dataMode: 'none' | 'selected' | 'all';
+  readonly partial: boolean;
+  readonly partialReasons: readonly string[];
   readonly createdAt: string;
 }
 

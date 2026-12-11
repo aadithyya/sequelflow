@@ -61,6 +61,9 @@ export interface SnapshotArtifact {
   readonly warnings: readonly string[];
   readonly includedDataTables: readonly string[];
   readonly rowCount: number;
+  /** True when a data limit stopped the copy. Partial sandboxes are still usable for reads. */
+  readonly partial: boolean;
+  readonly partialReasons: readonly string[];
   readonly limits: SnapshotLimits;
   readonly consistency: 'repeatable-read-read-only';
   readonly fingerprint: string;
@@ -127,6 +130,7 @@ async function buildSnapshotInTransaction(
 
   const preDataSql = buildPreDataSql(info, options, includedSet, warnings);
   const data: SnapshotTableData[] = [];
+  const partialReasons: string[] = [];
   let rowCount = 0;
   let byteCount = 0;
 
@@ -156,6 +160,7 @@ async function buildSnapshotInTransaction(
       });
       rowCount += fetched.rows.length;
       byteCount += fetched.bytes;
+      if (fetched.partialReason) partialReasons.push(fetched.partialReason);
       data.push({
         schema: table.schema,
         table: table.name,
@@ -163,7 +168,15 @@ async function buildSnapshotInTransaction(
         rows: fetched.rows,
         hasIdentity: table.columns.some((column) => column.identity !== 'none'),
       });
+      if (fetched.stopAll) break;
     }
+  }
+
+  const partial = partialReasons.length > 0;
+  for (const reason of partialReasons) {
+    warnings.push(
+      `Sandbox data is partial: ${reason} Promotion of a statement whose affected rows are incomplete is blocked by the coverage check.`,
+    );
   }
 
   const postDataSql = buildPostDataSql(info, includedSet, warnings);
@@ -176,6 +189,8 @@ async function buildSnapshotInTransaction(
       included: [...includedSet].sort(),
       preDataSql,
       postDataSql,
+      partial,
+      partialReasons,
       data: data.map((table) => ({
         table: `${table.schema}.${table.table}`,
         columns: table.columns,
@@ -203,6 +218,8 @@ async function buildSnapshotInTransaction(
     warnings,
     includedDataTables: [...includedSet].sort(),
     rowCount,
+    partial,
+    partialReasons,
     limits: {
       maxRows,
       maxBytes,
@@ -226,11 +243,14 @@ async function fetchTableRows(
     readonly deadline: number;
     readonly key: string;
   },
-): Promise<{ rows: unknown[][]; bytes: number }> {
+): Promise<{ rows: unknown[][]; bytes: number; partialReason?: string; stopAll?: boolean }> {
   if (limits.remainingRows <= 0) {
-    throw new Error(
-      `Snapshot stopped: selected data exceeds the configured row limit before ${limits.key}. Select fewer tables or raise the limit explicitly.`,
-    );
+    return {
+      rows: [],
+      bytes: 0,
+      partialReason: `the configured row limit was reached before reading ${limits.key}.`,
+      stopAll: true,
+    };
   }
   const rows: unknown[][] = [];
   let bytes = 0;
@@ -238,9 +258,12 @@ async function fetchTableRows(
   try {
     for (;;) {
       if (Date.now() > limits.deadline) {
-        throw new Error(
-          `Snapshot stopped: reading ${limits.key} exceeded the configured duration limit.`,
-        );
+        return {
+          rows,
+          bytes,
+          partialReason: `reading ${limits.key} exceeded the configured duration limit.`,
+          stopAll: true,
+        };
       }
       const batch = await source.query<Record<string, unknown>>(
         `FETCH FORWARD ${DATA_BATCH_ROWS} FROM sequelflow_snapshot_rows`,
@@ -250,19 +273,30 @@ async function fetchTableRows(
         const values = columns.map((column) => normalizeSnapshotValue(row[column] ?? null));
         const rowBytes = Buffer.byteLength(JSON.stringify(values), 'utf8');
         if (rowBytes > limits.maxRowBytes) {
-          throw new Error(
-            `Snapshot stopped: a row in ${limits.key} is ${rowBytes} bytes, which exceeds the ${limits.maxRowBytes} byte per-row limit.`,
-          );
+          // Skip the row rather than storing a value that would be silently
+          // truncated. The partial flag makes the omission visible, and the
+          // coverage check blocks promotion if this table is affected.
+          return {
+            rows,
+            bytes,
+            partialReason: `a row in ${limits.key} exceeded the ${limits.maxRowBytes} byte per-row limit and was not copied.`,
+          };
         }
         if (rows.length + 1 > limits.remainingRows) {
-          throw new Error(
-            `Snapshot stopped: selected data exceeds the configured row limit while reading ${limits.key}. Select fewer tables or raise the limit explicitly.`,
-          );
+          return {
+            rows,
+            bytes,
+            partialReason: `the configured row limit was reached while reading ${limits.key}.`,
+            stopAll: true,
+          };
         }
         if (bytes + rowBytes > limits.remainingBytes) {
-          throw new Error(
-            `Snapshot stopped: selected data exceeds the configured byte limit while reading ${limits.key}.`,
-          );
+          return {
+            rows,
+            bytes,
+            partialReason: `the configured byte limit was reached while reading ${limits.key}.`,
+            stopAll: true,
+          };
         }
         rows.push(values);
         bytes += rowBytes;

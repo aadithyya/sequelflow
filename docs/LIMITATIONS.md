@@ -61,8 +61,11 @@ Snapshot metadata and row data are read in one `REPEATABLE READ, READ ONLY` tran
 rows, and sequence state come from the same database snapshot. Data is streamed with a cursor in
 batches; it is never fetched with an unbounded `SELECT` or a separate `COUNT(*)`. The defaults are
 250,000 rows, 64 MiB total, 1 MiB per row, and a 300-second read budget. The artifact records the
-effective limits and `consistency: 'repeatable-read-read-only'`. A full copy still requires explicit
-acknowledgement.
+effective limits, `consistency: 'repeatable-read-read-only'`, and `partial` with the reasons when a
+limit stopped the copy. A limit no longer aborts the snapshot: the rows already read are kept, an
+oversized row is skipped, and the incomplete data is marked and surfaced in `sandbox.create`, the UI,
+and the plan warnings. Reads from a partial sandbox can be misleading; promotion from it is allowed
+only when the coverage check proves the reviewed statement still affects exactly the captured rows.
 
 ## Change capture
 
@@ -118,7 +121,11 @@ Promotion is blocked when:
 - an insert depends on a sequence that is cycling, has a non-positive increment, is not owned by the
   inserted column, or receives a non-integer value,
 - a `bigint[]`/`numeric[]` value is multidimensional (its element text is not a decimal), or a changed
-  `json`/`jsonb` value contains an integer outside the IEEE-754 safe range.
+  `json`/`jsonb` value contains an integer outside the IEEE-754 safe range,
+- the statement cannot be reduced to an exact read-only coverage selector (`ON CONFLICT`,
+  `WHERE CURRENT OF`, `SELECT INTO` inside `INSERT ... SELECT`, ambiguous unqualified relations),
+- the target's selector does not select exactly the planned primary keys (or, for `INSERT ... SELECT`,
+  the same row multiset) at plan time or inside the apply transaction (`PLAN_COVERAGE_MISMATCH`).
 
 Promotion does not implement conflict resolution, upserts, retries, partial apply, or cross-database
 fan-out. A plan is single-use and applies all-or-nothing.
@@ -130,8 +137,10 @@ Plan integrity:
 - Plans expire 15 minutes after creation (`PLAN_EXPIRED`).
 - A plan is bound to a hash of the reviewed target endpoint (host, port, database, user, TLS mode, and
   reported server version). Apply rejects a different target (`PLAN_TARGET_MISMATCH`).
-- Apply locks every affected table in deterministic order in `SHARE ROW EXCLUSIVE` mode, then
-  re-introspects the target before applying any row change and again before commit.
+- Apply locks every affected table and every relation a coverage selector reads in deterministic order
+  in `SHARE ROW EXCLUSIVE` mode, then re-introspects the target and runs the coverage queries before
+  applying any row change and again before commit. The lock set covers `INSERT ... SELECT` source
+  tables, so concurrent writers cannot change the verified row set before the transaction ends.
 - Every step re-checks triggers, rules, and RLS on the actual target table, and requires exactly one
   affected row.
 
@@ -201,6 +210,11 @@ These are areas that have **not** been verified in the development environment:
   `BigInt` and `numeric`/`interval` as text; the code also handles the node-postgres shapes (decimal
   strings and a `postgres-interval` object), but those shapes were not observed against a native server
   here.
+- **Plan coverage was verified only on the embedded engine.** `test/coverage.test.ts` and the agent
+  end-to-end test prove the selector and apply-time mismatch logic against PGlite. A native server's
+  collation, `TimeZone`, and driver value shapes have not been observed; those differences are exactly
+  what the coverage check is intended to catch, so a native run may surface new false or true
+  mismatches.
 - **No VS Code binary or Extension Development Host was available.** Activation, command wiring,
   webview rendering, CSP behavior, and `SecretStorage` interactions are typechecked and bundled but
   not exercised in a running editor.
@@ -209,8 +223,9 @@ These are areas that have **not** been verified in the development environment:
 See [STATUS.md](STATUS.md) for the exact matrix, [MILESTONE-1.md](MILESTONE-1.md) for the hardening
 acceptance report, [MILESTONE-2.md](MILESTONE-2.md) for provider fidelity and conformance evidence, and
 [MILESTONE-3.md](MILESTONE-3.md) for response-contract evidence, and
-[MILESTONE-9.md](MILESTONE-9.md) for exact numeric capture, and
-[MILESTONE-10.md](MILESTONE-10.md) for exact numeric arrays.
+[MILESTONE-9.md](MILESTONE-9.md) for exact numeric capture,
+[MILESTONE-10.md](MILESTONE-10.md) for exact numeric arrays, and
+[MILESTONE-13.md](MILESTONE-13.md) for plan coverage and partial snapshots.
 
 ## Operational
 

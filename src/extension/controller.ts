@@ -28,6 +28,8 @@ interface SandboxState {
   readonly tables: readonly TableInfo[];
   readonly rowCount: number;
   readonly dataMode: SnapshotDataMode;
+  readonly partial: boolean;
+  readonly partialReasons: readonly string[];
   readonly createdAt: string;
 }
 
@@ -773,12 +775,18 @@ export class SequelFlowController implements vscode.Disposable {
         tables: result.tables,
         rowCount: result.snapshot.rowCount,
         dataMode: result.snapshot.dataMode,
+        partial: result.snapshot.partial,
+        partialReasons: result.snapshot.partialReasons,
         createdAt: result.snapshot.capturedAt,
       };
       this.sandboxes.set(profile.id, state);
       this.lastPlan = undefined;
       this.panel.post({ type: 'schema', tables: state.tables, fingerprint: state.fingerprint });
-      this.setStatus(`Sandbox ready: ${state.tables.length} table(s), ${state.rowCount} row(s).`);
+      this.setStatus(
+        state.partial
+          ? `Sandbox ready with partial data: ${state.tables.length} table(s), ${state.rowCount} row(s). Limits stopped the copy.`
+          : `Sandbox ready: ${state.tables.length} table(s), ${state.rowCount} row(s).`,
+      );
       this.pushState();
       return state;
     } catch (error) {
@@ -1269,6 +1277,8 @@ function summarizeSandbox(sandbox: SandboxState): SandboxSummary {
     })),
     rowCount: sandbox.rowCount,
     dataMode: sandbox.dataMode,
+    partial: sandbox.partial,
+    partialReasons: sandbox.partialReasons,
     createdAt: sandbox.createdAt,
   };
 }
