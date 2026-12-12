@@ -96,6 +96,11 @@ the Marketplace publisher ID you control, and review [docs/STATUS.md](docs/STATU
    it cannot be replayed. Every attempt is recorded in a durable local ledger before the target is
    touched; if the commit outcome is ever unknown, `promotion.status` can confirm it against the
    target's transaction log instead of guessing.
+8. **Audit what happened.** Every review step is appended to a local review history: the sandbox that was
+   created, each statement that ran with its risk class and change count, each plan that was built or
+   blocked (with reasons), and each plan that was applied, rejected or expired. Row values are **not**
+   recorded unless you enable `sequelflow.history.storeImages`. Run **SequelFlow: Export Review History**
+   to write the history and the promotion ledger to a JSON file you choose.
 
 ## What can be promoted
 
@@ -152,6 +157,12 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the module map, protocol, a
 Read [SECURITY.md](SECURITY.md), [PRIVACY.md](PRIVACY.md), and
 [docs/SECURITY-MODEL.md](docs/SECURITY-MODEL.md). Report vulnerabilities privately as described in
 SECURITY.md.
+
+The review history is local to your machine at `<globalStorage>/review-history.jsonl` and keeps 90 days
+by default (`sequelflow.history.retentionDays`, `0` keeps everything). It records statement text — which
+can contain SQL literals — and never parameter values, connection strings, or credentials. Captured
+before/after row images are stored only when you opt in with `sequelflow.history.storeImages`, and are
+omitted with a recorded reason when a change set exceeds the per-statement budget.
 
 ## Limitations
 

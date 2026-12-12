@@ -93,6 +93,8 @@ const child = spawn(process.execPath, [agentPath], {
   env: {
     ...process.env,
     SEQUELFLOW_LEDGER_PATH: path.join(extractDir, 'promotion-ledger.jsonl'),
+    // Nested on purpose: the packaged agent must create the parent directory.
+    SEQUELFLOW_HISTORY_PATH: path.join(extractDir, 'state', 'review-history.jsonl'),
   },
 });
 const reader = createInterface({ input: child.stdout, crlfDelay: Infinity });
@@ -376,6 +378,29 @@ try {
     `promotion.status did not report a recorded commit: ${status.status}`,
   );
   assert(status.xid === applied.xid, 'promotion.status reported a different transaction id');
+  const history = await call('history.export', {});
+  const kinds = history.events.map((event) => event.kind);
+  assert(
+    kinds.includes('sandbox.created') &&
+      kinds.includes('statement.executed') &&
+      kinds.includes('plan.created') &&
+      kinds.includes('plan.applied'),
+    `packaged agent did not record the review history: ${kinds.join(', ')}`,
+  );
+  // Row values are captured only when the operator opts in. Statement text is
+  // recorded on purpose, so this checks the captured images structurally rather
+  // than searching for a literal that also appears in the SQL.
+  const imageLeaks = history.events.filter(
+    (event) => event.data.images !== undefined || event.data.imagesBytes !== undefined,
+  );
+  assert(
+    imageLeaks.length === 0,
+    `default review history captured row images in ${imageLeaks.length} event(s)`,
+  );
+  assert(
+    history.promotions.some((entry) => entry.planId === plan.id && entry.status === 'committed'),
+    'packaged agent did not export the promotion ledger record',
+  );
   const targetRows = await targetDb.query('select name from app.users where id = 1');
   assert(targetRows.rows[0]?.name === 'Augusta', 'promotion did not reach the target database');
   let replayBlocked = false;

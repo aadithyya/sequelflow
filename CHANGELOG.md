@@ -256,6 +256,30 @@ Initial pre-release.
   `ledgerRecorded: false`, the transaction id, and a warning.
 - `promotion.apply` results now include `xid` and `ledgerRecorded`.
 
+### Added (Milestone 15)
+
+- **A review history.** Each review step is appended to a local, fsynced JSON Lines journal separate from
+  the promotion ledger: `sandbox.created` (provider, engine, fingerprint, partial flag and reasons, row
+  and table counts), `statement.executed` (statement text, risk level, statement family, change count,
+  truncation and promotion-retention flags, duration), `plan.created` and `plan.blocked` (digest,
+  expiry, step counts, coverage, and up to 20 blocker reasons), `plan.applied` (transaction id,
+  fingerprints, step counts), `plan.rejected` (error code and reason), and `plan.expired`.
+- **Privacy by default.** Row values and parameter values are never recorded unless the operator opts
+  in; statement text is recorded because it is the audit trail. `sequelflow.history.storeImages`
+  (default `false`) stores captured before/after images only when they fit a 64 KiB per-statement budget
+  and records `imagesOmitted: "over-budget"` otherwise.
+- **Retention.** `sequelflow.history.retentionDays` (default 90, `0` keeps everything) prunes the journal
+  atomically when the agent loads it. The promotion ledger is never pruned, because deleting an
+  unresolved attempt would destroy the only evidence of a possibly-committed transaction. A 64 MiB size
+  cap trims the oldest history events instead of refusing work.
+- **`history.export`** returns the events, the promotion ledger entries, the active retention/image
+  settings, and diagnostics (dropped events, corrupt archives, pruned events), bounded by count and
+  bytes. `SequelFlow: Export Review History` writes it through a save dialog.
+- **Journaling never fails the audited operation.** A write error, an unserializable event, or an
+  oversized line is counted, surfaced as a warning on the sandbox/execute/plan/apply result, and
+  reported in the export. A damaged journal is preserved as `review-history.jsonl.corrupt-<timestamp>`
+  and a fresh one starts.
+
 ### Known limitations
 
 See [docs/LIMITATIONS.md](docs/LIMITATIONS.md). Notable: no Docker sandbox, no schema promotion, no

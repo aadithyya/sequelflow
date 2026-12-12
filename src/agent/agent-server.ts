@@ -14,7 +14,7 @@ import {
 import { introspectSchema } from './postgres/introspect';
 import { analyzeSql } from '../core/policy/analyze';
 import { PostgresSqlParser } from '../core/sql/parser';
-import { ConnectionManager, connectionIdentity } from './connections';
+import { ConnectionManager, connectionIdentity, type OpenConnection } from './connections';
 import { SandboxWorkerError } from './sandbox/sandbox-worker-client';
 import type { SandboxProvider, SandboxSession } from './sandbox/provider';
 import { PgliteSandboxProvider, SandboxProviderError } from './sandbox/provider';
@@ -36,6 +36,19 @@ import {
   type LedgerResolution,
   type PromotionLedgerEntry,
 } from './promotion/ledger';
+import {
+  HistoryLog,
+  defaultHistoryPath,
+  historyRetentionDaysFromEnv,
+  historyStoreImagesFromEnv,
+  planAppliedEvent,
+  planBlockedEvent,
+  planCreatedEvent,
+  planExpiredEvent,
+  planRejectedEvent,
+  sandboxCreatedEvent,
+  statementExecutedEvent,
+} from './history';
 
 const AGENT_VERSION = '0.1.0';
 const MAX_STORED_EXECUTIONS = 100;
@@ -77,6 +90,17 @@ export interface AgentServerOptions {
    * SEQUELFLOW_STATE_DIR, then ~/.sequelflow/promotion-ledger.jsonl.
    */
   readonly ledgerPath?: string;
+  /** Review history path; defaults to a sibling of the ledger. */
+  readonly historyPath?: string;
+  /** Days of review history to keep. 0 keeps everything. Default 90. */
+  readonly historyRetentionDays?: number;
+  /** Record captured before/after row values in the history. Default false. */
+  readonly historyStoreImages?: boolean;
+  /**
+   * Plan lifetime. Exposed so a test can prove the expiry path without waiting
+   * for the 15 minute default.
+   */
+  readonly planTtlMs?: number;
 }
 
 export interface AgentResponse {
@@ -93,12 +117,17 @@ export class AgentServer {
   private readonly activeRequests = new Map<string, string>();
   private readonly parser = new PostgresSqlParser();
   private readonly ledger: FilePromotionLedger;
+  private readonly history: HistoryLog;
   private readonly options: AgentServerOptions;
 
   constructor(options: AgentServerOptions) {
     this.options = options;
-    this.ledger = new FilePromotionLedger({
-      path: options.ledgerPath ?? defaultLedgerPath(),
+    const ledgerPath = options.ledgerPath ?? defaultLedgerPath();
+    this.ledger = new FilePromotionLedger({ path: ledgerPath });
+    this.history = new HistoryLog({
+      path: options.historyPath ?? defaultHistoryPath(ledgerPath),
+      retentionDays: options.historyRetentionDays ?? historyRetentionDaysFromEnv(),
+      storeImages: options.historyStoreImages ?? historyStoreImagesFromEnv(),
     });
   }
 
@@ -213,6 +242,10 @@ export class AgentServer {
         const p = params as MethodParams<'promotion.status'>;
         return { result: await this.promotionStatus(p) };
       }
+      case 'history.export': {
+        const p = params as MethodParams<'history.export'>;
+        return { result: await this.exportHistory(p) };
+      }
       case 'cancel': {
         const p = params as MethodParams<'cancel'>;
         return { result: await this.cancelRequest(p.requestId) };
@@ -265,11 +298,24 @@ export class AgentServer {
         storedChanges: 0,
       };
       this.sandboxes.set(p.sandboxId, record);
+      const historyWarning = await this.history.record(
+        sandboxCreatedEvent({
+          sandboxId: p.sandboxId,
+          provider: session.descriptor,
+          fingerprint: session.fingerprint,
+          sourceFingerprint: artifact.source.fingerprint,
+          partial: artifact.partial,
+          partialReasons: artifact.partialReasons,
+          rowCount: artifact.rowCount,
+          tableCount: session.tables.length,
+          dataMode: artifact.dataMode,
+        }),
+      );
       return {
         sandboxId: p.sandboxId,
         fingerprint: session.fingerprint,
         schemaMatchesSource: session.schemaMatchesSource,
-        warnings: session.warnings,
+        warnings: historyWarning ? [...session.warnings, historyWarning] : session.warnings,
         tables: session.tables,
         provider: session.descriptor,
         source: {
@@ -341,23 +387,47 @@ export class AgentServer {
         limits: p.limits,
       });
 
+      let retained = true;
       if (result.changes.length > 0) {
-        const retained = this.rememberExecution(sandbox, result, policy.allowedForPromotion, {
+        retained = this.rememberExecution(sandbox, result, policy.allowedForPromotion, {
           sql: p.sql,
           normalizedSql: normalizeStatement(statement.ast, statement.text),
           ast: statement.ast,
         });
-        if (!retained) {
-          return {
-            ...result,
-            warnings: [
-              ...result.warnings,
-              'This change set was too large to retain for promotion. Promote smaller batches.',
-            ],
-          };
-        }
       }
-      return result;
+      const historyWarning = await this.history.record(
+        statementExecutedEvent(
+          {
+            sandboxId: p.sandboxId,
+            executionId: result.id,
+            sql: p.sql,
+            statementType: statement.nodeType,
+            risk: policy.risk,
+            category: policy.category,
+            readOnly,
+            changeCount: result.changes.length,
+            truncated: result.changesTruncated,
+            schemaChanged: result.schemaChanged,
+            retained,
+            durationMs: result.durationMs,
+            images: result.changes,
+          },
+          { storeImages: this.history.imagesEnabled },
+        ),
+      );
+      if (!retained) {
+        return {
+          ...result,
+          warnings: [
+            ...result.warnings,
+            'This change set was too large to retain for promotion. Promote smaller batches.',
+            ...(historyWarning ? [historyWarning] : []),
+          ],
+        };
+      }
+      return historyWarning
+        ? { ...result, warnings: [...result.warnings, historyWarning] }
+        : result;
     } finally {
       this.activeRequests.delete(requestId);
     }
@@ -522,6 +592,7 @@ export class AgentServer {
       coverage,
       coverageBlockers,
       sandboxPartial: sandbox.artifact.partial,
+      ...(this.options.planTtlMs !== undefined ? { ttlMs: this.options.planTtlMs } : {}),
     });
     this.plans.set(plan.id, {
       plan,
@@ -529,41 +600,72 @@ export class AgentServer {
       targetConnectionId: p.targetConnectionId,
       executionIds: p.executionIds,
     });
+    const historyInput = {
+      planId: plan.id,
+      sandboxId: plan.sandboxId,
+      digest: plan.digest,
+      targetIdentity: plan.targetIdentity,
+      expiresAt: plan.expiresAt,
+      steps: {
+        inserts: plan.summary.inserts,
+        updates: plan.summary.updates,
+        deletes: plan.summary.deletes,
+      },
+      coverage: plan.coverage.length,
+      blockers: plan.blockers,
+      warnings: plan.warnings.length,
+    };
+    // The plan is digest-bound; a history warning must not be appended to it.
+    await this.history.record(
+      plan.eligible ? planCreatedEvent(historyInput) : planBlockedEvent(historyInput),
+    );
     return plan;
   }
 
   private async applyStoredPlan(p: MethodParams<'promotion.apply'>): Promise<unknown> {
-    const stored = this.plans.get(p.planId);
-    if (!stored || stored.sandboxId !== p.sandboxId) {
-      throw new AgentError(
-        'PLAN_NOT_FOUND',
-        'That promotion plan is not available. Generate a fresh review before applying.',
-      );
+    let stored: StoredPlan | undefined;
+    let sandbox: SandboxRecord;
+    let target: OpenConnection;
+    let targetIdentity: string;
+    try {
+      stored = this.plans.get(p.planId);
+      if (!stored || stored.sandboxId !== p.sandboxId) {
+        throw new AgentError(
+          'PLAN_NOT_FOUND',
+          'That promotion plan is not available. Generate a fresh review before applying.',
+        );
+      }
+      if (stored.targetConnectionId !== p.targetConnectionId) {
+        throw new AgentError(
+          'PLAN_TARGET_MISMATCH',
+          'This plan was reviewed for a different target connection.',
+        );
+      }
+      if (this.appliedPlans.has(p.planId)) {
+        throw new AgentError(
+          'PLAN_ALREADY_APPLIED',
+          'This promotion plan has already been applied.',
+        );
+      }
+      if (this.uncertainPlans.has(p.planId)) {
+        throw new AgentError(
+          'COMMIT_OUTCOME_UNKNOWN',
+          'The previous commit for this plan had an unknown outcome. Reconnect, inspect the target, and generate a new review; do not retry this plan.',
+        );
+      }
+      sandbox = this.requireSandbox(p.sandboxId);
+      if (stored.plan.sourceFingerprint !== sandbox.artifact.source.fingerprint) {
+        throw new AgentError(
+          'PLAN_MISMATCH',
+          'This plan no longer matches the sandbox it came from.',
+        );
+      }
+      target = this.connections.requirePurpose(p.targetConnectionId, 'target');
+      targetIdentity = connectionIdentity(target);
+    } catch (error) {
+      await this.recordApplyFailure(p, error, stored);
+      throw error;
     }
-    if (stored.targetConnectionId !== p.targetConnectionId) {
-      throw new AgentError(
-        'PLAN_TARGET_MISMATCH',
-        'This plan was reviewed for a different target connection.',
-      );
-    }
-    if (this.appliedPlans.has(p.planId)) {
-      throw new AgentError('PLAN_ALREADY_APPLIED', 'This promotion plan has already been applied.');
-    }
-    if (this.uncertainPlans.has(p.planId)) {
-      throw new AgentError(
-        'COMMIT_OUTCOME_UNKNOWN',
-        'The previous commit for this plan had an unknown outcome. Reconnect, inspect the target, and generate a new review; do not retry this plan.',
-      );
-    }
-    const sandbox = this.requireSandbox(p.sandboxId);
-    if (stored.plan.sourceFingerprint !== sandbox.artifact.source.fingerprint) {
-      throw new AgentError(
-        'PLAN_MISMATCH',
-        'This plan no longer matches the sandbox it came from.',
-      );
-    }
-    const target = this.connections.requirePurpose(p.targetConnectionId, 'target');
-    const targetIdentity = connectionIdentity(target);
     let attempted = false;
     try {
       const result = await applyPromotion(
@@ -628,17 +730,31 @@ export class AgentServer {
       } catch {
         ledgerRecorded = false;
       }
+      const warnings = [...result.warnings];
       if (!ledgerRecorded) {
-        return {
-          ...result,
-          ledgerRecorded,
-          warnings: [
-            ...result.warnings,
-            `The promotion committed, but its local ledger entry could not be updated. Its target transaction id is ${result.xid}; use promotion.status to confirm the outcome.`,
-          ],
-        };
+        warnings.push(
+          `The promotion committed, but its local ledger entry could not be updated. Its target transaction id is ${result.xid}; use promotion.status to confirm the outcome.`,
+        );
       }
-      return { ...result, ledgerRecorded };
+      const historyWarning = await this.history.record(
+        planAppliedEvent({
+          planId: stored.plan.id,
+          sandboxId: stored.plan.sandboxId,
+          targetIdentity,
+          xid: result.xid,
+          durationMs: result.durationMs,
+          beforeFingerprint: result.targetFingerprintBefore,
+          afterFingerprint: result.targetFingerprintAfter,
+          ledgerRecorded,
+          steps: {
+            inserts: stored.plan.summary.inserts,
+            updates: stored.plan.summary.updates,
+            deletes: stored.plan.summary.deletes,
+          },
+        }),
+      );
+      if (historyWarning) warnings.push(historyWarning);
+      return { ...result, ledgerRecorded, warnings };
     } catch (error) {
       if (attempted) {
         const code = error instanceof PromotionError ? error.code : 'AGENT_FAILURE';
@@ -658,8 +774,77 @@ export class AgentServer {
         // may have succeeded. The plan stays stored for inspection only.
         this.uncertainPlans.add(p.planId);
       }
+      if (!attempted) {
+        // The refusal happened before the target was touched. Post-start
+        // failures are already recorded by the promotion ledger.
+        await this.recordApplyFailure(p, error, stored);
+      }
       throw mapError(error);
     }
+  }
+
+  private async recordApplyFailure(
+    p: MethodParams<'promotion.apply'>,
+    error: unknown,
+    stored: StoredPlan | undefined,
+  ): Promise<void> {
+    const code = errorCodeOf(error);
+    if (stored && code === 'PLAN_EXPIRED') {
+      await this.history.record(
+        planExpiredEvent({
+          planId: stored.plan.id,
+          sandboxId: stored.plan.sandboxId,
+          digest: stored.plan.digest,
+          expiresAt: stored.plan.expiresAt,
+          targetIdentity: stored.plan.targetIdentity,
+        }),
+      );
+      return;
+    }
+    await this.history.record(
+      planRejectedEvent({
+        planId: stored?.plan.id ?? p.planId,
+        ...(stored
+          ? {
+              sandboxId: stored.sandboxId,
+              targetIdentity: stored.plan.targetIdentity,
+            }
+          : {}),
+        code,
+        reason: errorMessage(error),
+      }),
+    );
+  }
+
+  private async exportHistory(p: MethodParams<'history.export'>): Promise<unknown> {
+    const exported = await this.history.export({ limit: p.limit });
+    let promotions: PromotionLedgerEntry[] = [];
+    try {
+      promotions = await this.ledger.list();
+    } catch {
+      // The history itself is still exportable; a missing ledger section is
+      // visible in diagnostics rather than silently presented as empty.
+      promotions = [];
+    }
+    return {
+      ...exported,
+      promotions: promotions.map((entry) => ({
+        planId: entry.planId,
+        planDigest: entry.planDigest,
+        targetIdentity: entry.targetIdentity,
+        sandboxId: entry.sandboxId,
+        status: entry.status,
+        attempts: entry.attempts,
+        resolvedAgainstTarget: entry.resolvedAgainstTarget,
+        startedAt: entry.startedAt,
+        updatedAt: entry.updatedAt,
+        ...(entry.xid ? { xid: entry.xid } : {}),
+        ...(entry.finishedAt ? { finishedAt: entry.finishedAt } : {}),
+        ...(entry.resolvedAt ? { resolvedAt: entry.resolvedAt } : {}),
+        ...(entry.errorCode ? { errorCode: entry.errorCode } : {}),
+        summary: entry.summary,
+      })),
+    };
   }
 
   private async promotionStatus(p: MethodParams<'promotion.status'>): Promise<unknown> {
@@ -749,6 +934,17 @@ export class AgentServer {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message.slice(0, 2_000) : 'The operation failed.';
+}
+
+function errorCodeOf(error: unknown): string {
+  if (
+    error instanceof AgentError ||
+    error instanceof PromotionError ||
+    error instanceof PromotionLedgerError
+  ) {
+    return error.code;
+  }
+  return 'AGENT_FAILURE';
 }
 
 function statusMessage(

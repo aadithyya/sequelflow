@@ -33,6 +33,7 @@ Local agent child process (Node, ELECTRON_RUN_AS_NODE)
   src/agent/promotion/coverage.ts   statement retention, selector derivation, coverage checks
   src/agent/promotion/apply.ts      transactional, re-verified apply
   src/agent/promotion/ledger.ts     durable attempt ledger, transaction-outcome resolution
+  src/agent/history.ts              review-history journal, retention pruning, export
   src/protocol/agent.ts             versioned Zod IPC schemas, provider descriptor
   src/protocol/lines.ts             bounded line reader + bounded message encoder
 
@@ -81,6 +82,7 @@ Methods (protocol v1):
 | `promotion.plan`                                        | Build and store a plan from selected executions               |
 | `promotion.apply`                                       | Apply a stored plan by ID                                     |
 | `promotion.status`                                      | Resolve a recorded attempt, optionally via the target xid     |
+| `history.export`                                        | Return the review history and the promotion ledger as JSON    |
 | `cancel`                                                | Cancel the in-flight sandbox execution                        |
 | `shutdown`                                              | Dispose sessions and sandboxes                                |
 
@@ -162,6 +164,21 @@ same twelve checks through any provider, including exact `bigint`/`numeric` scal
    target identity. The ledger never contains SQL, parameter values, or credentials.
 1. A connection-level failure during `COMMIT` becomes `COMMIT_OUTCOME_UNKNOWN`; the plan is retained
    but cannot be replayed. Otherwise the plan is marked applied and removed. Plans are single-use.
+
+## Review history
+
+`src/agent/history.ts` keeps a second append-only JSON Lines journal, deliberately separate from the
+promotion ledger. The ledger answers a correctness question and is never pruned; the history answers an
+audit question and follows a retention policy, so pruning one cannot destroy the evidence of an
+unresolved commit in the other. Every append is fsynced, one event per line, capped at 128 KiB per line
+and 64 MiB per file (the size cap trims the oldest events; the ledger refuses instead). `AgentServer`
+records `sandbox.created`, `statement.executed`, `plan.created`, `plan.blocked`, `plan.applied`,
+`plan.rejected` and `plan.expired`. A write failure is counted and returned as a warning so the audited
+operation never fails because the audit log did; a damaged journal is renamed to
+`.corrupt-<timestamp>` and a fresh one starts. Row images are recorded only when
+`sequelflow.history.storeImages` is enabled and they fit a 64 KiB per-statement budget; statement text
+is recorded by default. `history.export` returns the events plus the ledger entries, bounded by count and
+bytes, and the `SequelFlow: Export Review History` command writes it through a save dialog.
 
 ## Key design decisions
 

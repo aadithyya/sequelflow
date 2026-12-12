@@ -65,7 +65,9 @@ afterEach(async () => {
   await current.targetDb.close();
 });
 
-async function start(options: { ledgerPath?: string } = {}): Promise<Running> {
+async function start(
+  options: { ledgerPath?: string; historyStoreImages?: boolean; planTtlMs?: number } = {},
+): Promise<Running> {
   const sourceDb = new PGlite();
   const targetDb = new PGlite();
   await sourceDb.waitReady;
@@ -79,7 +81,18 @@ async function start(options: { ledgerPath?: string } = {}): Promise<Running> {
   const ledgerPath =
     options.ledgerPath ??
     path.join(process.cwd(), 'test', '.tmp', 'ledger', `ledger-${randomUUID()}.jsonl`);
-  const server = new AgentServer({ workerPath, ledgerPath });
+  // Each test gets its own history journal; the default places it beside the
+  // ledger, and the ledger directory is shared by all test runs.
+  const historyPath = path.join(path.dirname(ledgerPath), `history-${randomUUID()}.jsonl`);
+  const server = new AgentServer({
+    workerPath,
+    ledgerPath,
+    historyPath,
+    ...(options.historyStoreImages !== undefined
+      ? { historyStoreImages: options.historyStoreImages }
+      : {}),
+    ...(options.planTtlMs !== undefined ? { planTtlMs: options.planTtlMs } : {}),
+  });
   let counter = 0;
   const call = async (method: string, params: unknown): Promise<unknown> => {
     const response = await server.handle({ v: 1, id: `req_${++counter}`, method, params });
@@ -125,10 +138,7 @@ function config(address: { host: string; port: number }) {
   };
 }
 
-async function applyOneUpdate(fx: Running): Promise<{
-  planId: string;
-  applied: { xid?: string; applied: { updates: number; total: number } };
-}> {
+async function preparePlan(fx: Running): Promise<{ planId: string; sandboxId: string }> {
   const sourceConfig = splitAddress(fx.sourceServer.getServerConn());
   await fx.call('connection.open', {
     connectionId: 'src',
@@ -159,12 +169,20 @@ async function applyOneUpdate(fx: Running): Promise<{
     executionIds: [update.id],
   })) as { id: string; eligible: boolean; blockers: string[] };
   if (!plan.eligible) throw new Error(plan.blockers.join(' '));
+  return { planId: plan.id, sandboxId: 'sbx_1' };
+}
+
+async function applyOneUpdate(fx: Running): Promise<{
+  planId: string;
+  applied: { xid?: string; applied: { updates: number; total: number } };
+}> {
+  const { planId } = await preparePlan(fx);
   const applied = (await fx.call('promotion.apply', {
     sandboxId: 'sbx_1',
     targetConnectionId: 'tgt',
-    planId: plan.id,
+    planId,
   })) as { xid?: string; applied: { updates: number; total: number } };
-  return { planId: plan.id, applied };
+  return { planId, applied };
 }
 
 describe('agent protocol against PostgreSQL wire protocol', () => {
@@ -580,5 +598,136 @@ describe('agent protocol against PostgreSQL wire protocol', () => {
       'select name from app.users order by id',
     );
     expect(rows.rows.map((row) => row.name)).toEqual(['Ada', 'Grace']);
+  }, 90_000);
+
+  it('records a review history of the review without row values by default', async () => {
+    const fx = await start();
+    const { planId } = await applyOneUpdate(fx);
+
+    const exported = (await fx.call('history.export', {})) as {
+      events: Array<{ kind: string; planId?: string; data: Record<string, unknown> }>;
+      promotions: Array<{ planId: string; status: string; xid?: string }>;
+      truncated: boolean;
+      diagnostics: { droppedEvents: number; prunedEvents: number; corruptArchives: number };
+    };
+    const kinds = exported.events.map((event) => event.kind);
+    expect(kinds.indexOf('sandbox.created')).toBeGreaterThanOrEqual(0);
+    expect(kinds.indexOf('statement.executed')).toBeGreaterThan(kinds.indexOf('sandbox.created'));
+    expect(kinds.indexOf('plan.created')).toBeGreaterThan(kinds.indexOf('statement.executed'));
+    expect(kinds.indexOf('plan.applied')).toBeGreaterThan(kinds.indexOf('plan.created'));
+
+    const appliedEvent = exported.events.find((event) => event.kind === 'plan.applied');
+    expect(appliedEvent?.planId).toBe(planId);
+    expect(appliedEvent?.data).toMatchObject({ ledgerRecorded: true });
+    expect(typeof appliedEvent?.data.xid).toBe('string');
+
+    const executed = exported.events.find((event) => event.kind === 'statement.executed');
+    expect(executed?.data).toMatchObject({
+      statementType: 'UpdateStmt',
+      changes: 2,
+      truncated: false,
+      retained: true,
+    });
+    expect(executed?.data.images).toBeUndefined();
+    // Row values must not appear anywhere in the default export.
+    expect(JSON.stringify(exported)).not.toContain('Ada!');
+
+    expect(exported.promotions).toHaveLength(1);
+    expect(exported.promotions[0]).toMatchObject({ planId, status: 'committed' });
+    expect(exported.diagnostics.droppedEvents).toBe(0);
+    expect(exported.truncated).toBe(false);
+  }, 90_000);
+
+  it('stores captured images only when the operator opts in', async () => {
+    const fx = await start({ historyStoreImages: true });
+    await applyOneUpdate(fx);
+    const exported = (await fx.call('history.export', {})) as {
+      events: Array<{ kind: string; data: Record<string, unknown> }>;
+    };
+    const executed = exported.events.find((event) => event.kind === 'statement.executed');
+    expect(executed?.data.images).toBeDefined();
+    expect(JSON.stringify(executed?.data.images)).toContain('Ada!');
+  }, 90_000);
+
+  it('records a refused apply and an expired plan in the history', async () => {
+    const fx = await start({ planTtlMs: 5 });
+    const { planId } = await preparePlan(fx);
+
+    await expect(
+      fx.call('promotion.apply', {
+        sandboxId: 'sbx_1',
+        targetConnectionId: 'tgt',
+        planId: 'promotion_never_created',
+      }),
+    ).rejects.toMatchObject({ code: 'PLAN_NOT_FOUND' });
+
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    await expect(
+      fx.call('promotion.apply', { sandboxId: 'sbx_1', targetConnectionId: 'tgt', planId }),
+    ).rejects.toMatchObject({ code: 'PLAN_EXPIRED' });
+
+    const exported = (await fx.call('history.export', {})) as {
+      events: Array<{ kind: string; planId?: string; data: Record<string, unknown> }>;
+    };
+    const rejected = exported.events.find((event) => event.kind === 'plan.rejected');
+    expect(rejected).toMatchObject({
+      planId: 'promotion_never_created',
+      data: { code: 'PLAN_NOT_FOUND' },
+    });
+    const expired = exported.events.find((event) => event.kind === 'plan.expired');
+    expect(expired?.planId).toBe(planId);
+
+    // Neither refusal touched the target, and neither wrote a ledger attempt.
+    const rows = await fx.targetDb.query<{ name: string }>(
+      'select name from app.users order by id',
+    );
+    expect(rows.rows.map((row) => row.name)).toEqual(['Ada', 'Grace']);
+    const status = (await fx.call('promotion.status', { planId })) as { status: string };
+    expect(status.status).toBe('not-found');
+  }, 90_000);
+
+  it('records a blocked plan with its reasons', async () => {
+    const fx = await start();
+    const sourceConfig = splitAddress(fx.sourceServer.getServerConn());
+    await fx.call('connection.open', {
+      connectionId: 'src',
+      purpose: 'source',
+      config: config(sourceConfig),
+      password: '',
+    });
+    await fx.call('sandbox.create', {
+      sandboxId: 'sbx_1',
+      sourceConnectionId: 'src',
+      options: { dataMode: 'all', acknowledgeFullData: true },
+    });
+    const update = (await fx.call('sandbox.execute', {
+      sandboxId: 'sbx_1',
+      contextId: 'ctx',
+      sql: "update app.users set name = name || '!' where email is not null",
+      explicitRun: true,
+      limits: { maxChangeRecords: 1 },
+    })) as { id: string };
+    await fx.call('connection.open', {
+      connectionId: 'tgt',
+      purpose: 'target',
+      config: config(fx.targetConfig),
+      password: '',
+    });
+    const plan = (await fx.call('promotion.plan', {
+      sandboxId: 'sbx_1',
+      targetConnectionId: 'tgt',
+      executionIds: [update.id],
+    })) as { id: string; eligible: boolean; blockers: string[] };
+    expect(plan.eligible).toBe(false);
+    expect(plan.blockers.length).toBeGreaterThan(0);
+
+    const exported = (await fx.call('history.export', {})) as {
+      events: Array<{ kind: string; planId?: string; data: Record<string, unknown> }>;
+    };
+    const blocked = exported.events.find((event) => event.kind === 'plan.blocked');
+    expect(blocked?.planId).toBe(plan.id);
+    expect(Array.isArray(blocked?.data.blockers)).toBe(true);
+    expect((blocked?.data.blockers as string[]).length).toBeGreaterThan(0);
   }, 90_000);
 });

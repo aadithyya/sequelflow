@@ -76,6 +76,11 @@
       {
         "command": "sequelflow.promoteChanges",
         "title": "SequelFlow: Promote Reviewed Changes"
+      },
+      {
+        "command": "sequelflow.exportHistory",
+        "title": "SequelFlow: Export Review History",
+        "icon": "$(export)"
       }
     ],
     "configuration": {
@@ -108,6 +113,18 @@
           "minimum": 1024,
           "maximum": 12582912,
           "description": "Maximum serialized result payload size. Kept below the agent's 16 MiB IPC message limit."
+        },
+        "sequelflow.history.retentionDays": {
+          "type": "number",
+          "default": 90,
+          "minimum": 0,
+          "maximum": 3650,
+          "description": "Days of review history to keep. 0 keeps everything. Retention applies to the review history only; the promotion ledger is never pruned because it records unresolved attempts."
+        },
+        "sequelflow.history.storeImages": {
+          "type": "boolean",
+          "default": false,
+          "description": "Record captured before/after row values in the review history. Off by default; statement text and counts are always recorded. Large change sets are omitted with a reason. Applies when the agent next starts."
         }
       }
     },

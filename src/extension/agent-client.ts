@@ -37,6 +37,10 @@ export interface AgentClientOptions {
   readonly agentPath: string;
   /** Durable promotion ledger path passed to the agent process. */
   readonly ledgerPath?: string;
+  /** Review history path passed to the agent process. */
+  readonly historyPath?: string;
+  readonly historyRetentionDays?: number;
+  readonly historyStoreImages?: boolean;
   readonly onExit?: (message: string) => void;
 }
 
@@ -75,6 +79,15 @@ export class AgentClient {
           ...process.env,
           ELECTRON_RUN_AS_NODE: '1',
           ...(this.options.ledgerPath ? { SEQUELFLOW_LEDGER_PATH: this.options.ledgerPath } : {}),
+          ...(this.options.historyPath
+            ? { SEQUELFLOW_HISTORY_PATH: this.options.historyPath }
+            : {}),
+          ...(this.options.historyRetentionDays !== undefined
+            ? { SEQUELFLOW_HISTORY_RETENTION_DAYS: String(this.options.historyRetentionDays) }
+            : {}),
+          ...(this.options.historyStoreImages !== undefined
+            ? { SEQUELFLOW_HISTORY_STORE_IMAGES: this.options.historyStoreImages ? '1' : '0' }
+            : {}),
         },
         stdio: ['pipe', 'pipe', 'pipe'],
         windowsHide: true,

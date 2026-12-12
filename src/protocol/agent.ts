@@ -439,6 +439,58 @@ const promotionStatusResultSchema = z.object({
   message: z.string().max(2000),
 });
 
+const historyEventSchema = z.object({
+  id: z.string().min(1).max(100),
+  kind: z.enum([
+    'sandbox.created',
+    'statement.executed',
+    'plan.created',
+    'plan.blocked',
+    'plan.applied',
+    'plan.rejected',
+    'plan.expired',
+  ]),
+  at: z.string().max(100),
+  sandboxId: z.string().max(200).optional(),
+  planId: z.string().max(200).optional(),
+  executionId: z.string().max(200).optional(),
+  targetIdentity: z.string().max(128).optional(),
+  data: z.record(z.string(), jsonSafeSchema),
+});
+
+const historyExportResultSchema = z.object({
+  exportedAt: z.string().max(100),
+  retentionDays: z.number().int().min(0),
+  storeImages: z.boolean(),
+  totalEvents: z.number().int().min(0),
+  events: z.array(historyEventSchema),
+  truncated: z.boolean(),
+  promotions: z.array(
+    z.object({
+      planId: z.string().max(200),
+      planDigest: z.string().max(128),
+      targetIdentity: z.string().max(128),
+      sandboxId: z.string().max(200),
+      status: z.enum(['pending', 'committed', 'aborted', 'unknown']),
+      attempts: z.number().int().min(0),
+      resolvedAgainstTarget: z.boolean(),
+      startedAt: z.string().max(100),
+      updatedAt: z.string().max(100),
+      xid: z.string().max(32).optional(),
+      finishedAt: z.string().max(100).optional(),
+      resolvedAt: z.string().max(100).optional(),
+      errorCode: z.string().max(100).optional(),
+      summary: promotionSummarySchema,
+    }),
+  ),
+  diagnostics: z.object({
+    droppedEvents: z.number().int().min(0),
+    corruptArchives: z.number().int().min(0),
+    prunedEvents: z.number().int().min(0),
+    lastError: z.string().max(200).optional(),
+  }),
+});
+
 /**
  * The contract every successful method result must satisfy. The agent and the
  * extension share one protocol; a response that does not match the declared
@@ -491,6 +543,7 @@ export const methodResultSchemas = {
   'promotion.plan': promotionPlanSchema,
   'promotion.apply': promotionApplyResultSchema,
   'promotion.status': promotionStatusResultSchema,
+  'history.export': historyExportResultSchema,
   cancel: z.object({
     cancelled: z.boolean(),
     sandboxId: z.string().optional(),
@@ -587,6 +640,11 @@ export const methodSchemas = {
     .object({
       planId: idSchema,
       targetConnectionId: idSchema.optional(),
+    })
+    .strict(),
+  'history.export': z
+    .object({
+      limit: z.number().int().min(1).max(50_000).optional(),
     })
     .strict(),
   cancel: z.object({ requestId: idSchema }).strict(),

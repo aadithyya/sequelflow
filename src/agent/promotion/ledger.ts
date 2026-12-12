@@ -101,6 +101,12 @@ export class FilePromotionLedger {
     return this.entries.get(planId);
   }
 
+  /** Every recorded attempt, in the order it was first recorded. */
+  async list(): Promise<PromotionLedgerEntry[]> {
+    await this.read();
+    return [...this.entries.values()];
+  }
+
   async begin(input: BeginPromotionInput): Promise<PromotionLedgerEntry> {
     return this.mutate(() => {
       const previous = this.entries.get(input.planId);

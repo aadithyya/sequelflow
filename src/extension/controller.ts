@@ -503,6 +503,44 @@ export class SequelFlowController implements vscode.Disposable {
     );
   }
 
+  /**
+   * Export the review history (and the durable promotion ledger) as JSON. The
+   * file is chosen by the user; SequelFlow never writes to a path implicitly.
+   */
+  async exportHistoryCommand(): Promise<void> {
+    const exported = await this.agent.request('history.export', { limit: 50_000 }, 120_000);
+    if (exported.events.length === 0 && exported.promotions.length === 0) {
+      void vscode.window.showInformationMessage(
+        'SequelFlow: the review history is empty. Nothing has been reviewed on this machine yet.',
+      );
+      return;
+    }
+    const stamp = exported.exportedAt.slice(0, 10);
+    const target = await vscode.window.showSaveDialog({
+      title: 'Export SequelFlow review history',
+      saveLabel: 'Export',
+      filters: { JSON: ['json'] },
+      defaultUri: vscode.Uri.file(`sequelflow-history-${stamp}.json`),
+    });
+    if (!target) return;
+    const document = JSON.stringify(
+      {
+        ...exported,
+        note: 'Statements and counts are always recorded. Row values appear only when the history.storeImages setting was enabled.',
+      },
+      null,
+      2,
+    );
+    await vscode.workspace.fs.writeFile(target, Buffer.from(document, 'utf8'));
+    this.setStatus(
+      `Exported ${exported.events.length} review event(s) and ${exported.promotions.length} promotion record(s).${
+        exported.truncated
+          ? ' The export was capped; older events remain in the local journal.'
+          : ''
+      }`,
+    );
+  }
+
   dispose(): void {
     if (this.analysisTimer) clearTimeout(this.analysisTimer);
     this.diagnostics.dispose();

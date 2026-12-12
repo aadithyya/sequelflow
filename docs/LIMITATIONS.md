@@ -166,6 +166,29 @@ Durable ledger limits:
 - The ledger refuses new attempts above 64 MiB instead of deleting history; archival is manual.
 - `promotion.status` is implemented in the agent protocol but is not yet shown in the webview.
 
+Review history limits:
+
+- The review history is a **separate** journal at `<globalStorage>/review-history.jsonl` (or
+  `SEQUELFLOW_HISTORY_PATH`), so the 90-day retention policy can never prune an unresolved promotion
+  record. The two files answer different questions and are exported together.
+- Statement text **is** recorded by default because it is the audit trail, and user SQL can contain
+  literals (`update users set name = 'Augusta'`). Parameter values, connection strings, and credentials
+  are never recorded. Captured before/after row images are opt-in (`sequelflow.history.storeImages`) and
+  are omitted with a recorded reason when they exceed the 64 KiB per-statement budget.
+- Retention (`sequelflow.history.retentionDays`, default 90, `0` keeps everything) is applied when the
+  agent loads the journal, i.e. at agent start, not continuously. The 64 MiB size cap trims the oldest
+  events to 75% instead of failing, so a long session is bounded by size rather than age.
+- A damaged history file is renamed to `review-history.jsonl.corrupt-<timestamp>` and a fresh journal
+  starts; journaling never fails a sandbox, execution, plan, or apply. Dropped events and archives are
+  counted and reported in the export, so a gap is visible rather than silent.
+- Statements that did not execute (policy-refused or failed inside the sandbox), connection open/close,
+  and sandbox destroy/reset are not journaled.
+- Diagnostics counters are per agent process and reset when it restarts. One agent process per history
+  file is assumed; concurrent tail repair or retention rewrite across two agents is not locked.
+- The history is available on the agent protocol (`history.export`) and through the
+  `SequelFlow: Export Review History` command; it is not yet shown in the webview. An export is capped
+  at 50,000 events / 8 MiB and reports `truncated`.
+
 Sequence advancement:
 
 - Owned sequences are advanced with `setval()` only after every other check has passed, using the
@@ -236,6 +259,10 @@ These are areas that have **not** been verified in the development environment:
 - **No VS Code binary or Extension Development Host was available.** Activation, command wiring,
   webview rendering, CSP behavior, and `SecretStorage` interactions are typechecked and bundled but
   not exercised in a running editor.
+- **The review history was verified only on the embedded engine and in the packaged agent.**
+  `test/history.test.ts`, `test/agent-e2e.test.ts`, and `npm run verify:vsix` prove the journal, its
+  retention, its corruption handling, and its export against PGlite. The export command, the save
+  dialog, and the settings notice were not exercised inside a VS Code host.
 - **No Docker was available.** The Docker path is not implemented, not merely untested.
 
 See [STATUS.md](STATUS.md) for the exact matrix, [MILESTONE-1.md](MILESTONE-1.md) for the hardening
@@ -244,13 +271,15 @@ acceptance report, [MILESTONE-2.md](MILESTONE-2.md) for provider fidelity and co
 [MILESTONE-9.md](MILESTONE-9.md) for exact numeric capture,
 [MILESTONE-10.md](MILESTONE-10.md) for exact numeric arrays,
 [MILESTONE-13.md](MILESTONE-13.md) for plan coverage and partial snapshots, and
-[MILESTONE-14.md](MILESTONE-14.md) for the durable promotion ledger and commit-status resolution.
+[MILESTONE-14.md](MILESTONE-14.md) for the durable promotion ledger and commit-status resolution, and
+[MILESTONE-15.md](MILESTONE-15.md) for the review history, its retention, and its export.
 
 ## Operational
 
 - Sandboxes, captured changes, and promotion plans live in agent memory. They are lost if the agent
   exits or crashes; an in-flight cancellation destroys the sandbox.
-- The extension does not persist a review history or an audit log.
+- The extension persists a local review history and promotion ledger (see above), but they are not a
+  distributed audit log and do not survive deleting extension storage.
 - The webview is not localized, and accessibility has not been audited with assistive technology.
 - The `publisher` field must be confirmed with your own Marketplace publisher ID; no marketplace
   release exists, and no extension icon is included.
