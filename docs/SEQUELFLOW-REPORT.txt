@@ -15,6 +15,13 @@ says "not tested", no amount of reading the code substitutes for the missing
 environment. Section 3 lists the verified state; sections 4 and 5 list every
 concern encountered, including the ones that remain open.
 
+Status note (2026-12-13): this report records the state on 2026-12-11. Milestones
+14-16 have since added the durable promotion ledger, the review history and its
+export, and a read-only History view with a promotion-status surface; the command
+count is now twelve. Section 5.2 and recommendation 7 are annotated accordingly.
+Claims still marked "not tested" below (native PostgreSQL, a VS Code host, Docker,
+CI) remain untested.
+
 -------------------------------------------------------------------------------
 1. WHAT SEQUELFLOW IS
 -------------------------------------------------------------------------------
@@ -470,10 +477,14 @@ or restart loses all of them. Cancelling an execution destroys the sandbox. This
 is a deliberate simplicity trade-off, but it means a long review session is
 fragile, and there is no resume.
 
-5.2 No review history or audit trail
-There is no persisted record of what was run, reviewed, blocked or promoted.
-For a tool whose whole purpose is review, that is a real gap. It also means
-"who promoted what, when" cannot be answered after the fact.
+5.2 No review history or audit trail (addressed)
+At the time of this report there was no persisted record of what was run,
+reviewed, blocked or promoted. Milestones 14-16 added a durable promotion
+ledger, an append-only review history with retention and export, and a read-only
+History view in the workbench, all local to the machine. The earlier concern
+remains valid in one form: the history is not a distributed audit log, is not
+immutable against a local administrator, and is not shown in a real VS Code host
+in the tests run here.
 
 5.3 The sandbox is not PostgreSQL
 The default engine is PGlite 0.6.1, which reports "PostgreSQL 19.0 (PGlite
@@ -557,7 +568,7 @@ latest milestone report are authoritative.
   - Native sandbox provisioning and the twelve conformance checks.
   - Native driver shapes for interval and numeric, and for arrays of them.
   - Concurrent sequence behavior under real write load.
-  - VS Code activation, all eleven commands, the webview, CSP, accessibility,
+  - VS Code activation, all twelve commands, the webview, CSP, accessibility,
     SecretStorage round-trips, and agent lifecycle inside the editor.
   - The CI workflow on a real runner.
   - Docker as a sandbox provider (not implemented, not merely untested).
@@ -581,7 +592,8 @@ latest milestone report are authoritative.
   6. Close the one structural protocol gap: a composed budget so rows plus
      changes cannot exceed 16 MiB by construction.
   7. Add persisted review history and a promotion audit log, or state clearly
-     that the product does not have one.
+     that the product does not have one. (Done in Milestones 14-16; the history
+     is local and best-effort, and the ledger is never pruned.)
   8. Confirm the publisher ID, add an icon, and only then consider a
      marketplace release.
 

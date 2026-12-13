@@ -64,7 +64,7 @@ Initial pre-release.
 - **Experimental native provider.** `NativeSandboxProvider` fails closed unless the database is empty,
   named `sequelflow_sandbox_*`, writable, non-PGlite, and grants `CREATE` on the database and `public`.
   It is not wired into the agent and was not executed against a native server here.
-- **Conformance suite.** A provider-agnostic harness runs eleven real-SQL checks (provision, bounded
+- **Conformance suite.** A provider-agnostic harness runs twelve real-SQL checks (provision, bounded
   read, read limit, user-defined types, insert/update/delete capture, capture cap, sequence, schema
   mutation/refresh, close) and reports PASS/FAIL evidence. It passes through the PGlite worker and the
   session executor; the native run is skipped without `SEQUELFLOW_NATIVE_PG_URL`.
@@ -279,6 +279,27 @@ Initial pre-release.
   oversized line is counted, surfaced as a warning on the sandbox/execute/plan/apply result, and
   reported in the export. A damaged journal is preserved as `review-history.jsonl.corrupt-<timestamp>`
   and a fresh one starts.
+
+### Added (Milestone 16)
+
+- **A read-only History view.** The workbench now shows the review journal with event filters (type,
+  UTC day range, sandbox/context, plan), newest-first pages, a load-older cursor, a per-event detail
+  view, and journal diagnostics. Statement text is rendered as text and bounded; rejected and failed
+  statements explain that their SQL was not recorded.
+- **`history.list`.** A bounded page method (50 by default, 100 maximum) with a stable `(at, id)` cursor,
+  `hasMore`/`nextCursor`, explicit `staleCursor` when retention removed the anchor, kind/date/context/plan
+  filters, and per-process diagnostics. Every page is validated against a Zod result contract.
+- **Lifecycle and refusal audit events.** `connection.opened|failed|closed`,
+  `sandbox.reset|destroyed|failed`, and `statement.rejected|failed` join the journal under a `v: 2`
+  envelope. Legacy v1 lines remain readable. Rejected and failed statements record a SQL fingerprint,
+  length, stage, and bounded codes — not the SQL text.
+- **Read-only Promotion Status.** A card reuses `promotion.status` to show the ledger's exact fields for a
+  history event's plan. An `unknown` outcome is shown with a reconciliation warning and no retry or
+  replay; the status lookup never applies or infers a promotion.
+- **Export from the view.** The History card's Export button routes through the extension host's save
+  dialog. The webview cannot supply a destination path, and the message contract rejects one.
+- **Non-fatal audit writes stay non-fatal.** All new events use the existing queue, size and retention
+  path; a failed append increments diagnostics and returns a warning instead of failing the operation.
 
 ### Known limitations
 

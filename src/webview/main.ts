@@ -1,6 +1,9 @@
 import type {
   AnalysisSummary,
+  HistoryEventView,
+  HistoryPageView,
   HostMessage,
+  PromotionStatusView,
   PublicProfile,
   SandboxSummary,
 } from '../protocol/webview';
@@ -72,6 +75,24 @@ let lastError: { code?: string; message: string } | null = null;
 let createMode: 'none' | 'all' | 'selected' = 'none';
 let tablesText = '';
 
+interface HistoryFilters {
+  kind: string;
+  from: string;
+  to: string;
+  contextId: string;
+  planId: string;
+}
+
+const historyFilters: HistoryFilters = { kind: '', from: '', to: '', contextId: '', planId: '' };
+let historyPage: HistoryPageView | null = null;
+let historyEvents: HistoryEventView[] = [];
+let historyLoading = false;
+let historyError: { code?: string; message: string } | null = null;
+let historyStale = false;
+let historySelectedId: string | null = null;
+let historyFiltersDirty = false;
+let promotionStatus: PromotionStatusView | null = null;
+
 const app = document.getElementById('app');
 if (!app) throw new Error('SequelFlow webview root is missing.');
 
@@ -122,6 +143,8 @@ window.addEventListener('message', (event: MessageEvent<HostMessage>) => {
       plan = null;
       planSandboxId = null;
       render();
+      // The apply event is now in the journal; refresh so the History view shows it.
+      requestHistory();
       return;
     }
     case 'changesCleared':
@@ -135,6 +158,33 @@ window.addEventListener('message', (event: MessageEvent<HostMessage>) => {
         plan = null;
         planSandboxId = null;
       }
+      render();
+      return;
+    case 'historyPage': {
+      const page = message.page;
+      if (message.cursor) {
+        const seen = new Set(historyEvents.map((event) => event.id));
+        historyEvents = [...historyEvents, ...page.events.filter((event) => !seen.has(event.id))];
+      } else {
+        historyEvents = [...page.events];
+      }
+      historyPage = page;
+      historyStale = page.staleCursor;
+      historyLoading = false;
+      historyError = null;
+      if (historySelectedId && !historyEvents.some((event) => event.id === historySelectedId)) {
+        historySelectedId = null;
+      }
+      render();
+      return;
+    }
+    case 'historyError':
+      historyLoading = false;
+      historyError = { code: message.code, message: message.message };
+      render();
+      return;
+    case 'promotionStatus':
+      promotionStatus = message.status;
       render();
       return;
     case 'error':
@@ -153,6 +203,7 @@ window.addEventListener('message', (event: MessageEvent<HostMessage>) => {
 });
 
 vscode.postMessage({ type: 'ready' });
+requestHistory();
 
 function render(): void {
   const root = app as HTMLElement;
@@ -166,7 +217,9 @@ function render(): void {
     renderResults(),
     renderChanges(),
     renderPromotion(),
+    renderHistory(),
   );
+  if (promotionStatus) root.append(renderPromotionStatus());
 }
 
 function renderHeader(): HTMLElement {
@@ -670,6 +723,482 @@ function renderPromotion(): HTMLElement {
   );
   section.append(planCard);
   return section;
+}
+
+const HISTORY_KINDS = [
+  'connection.opened',
+  'connection.closed',
+  'connection.failed',
+  'sandbox.created',
+  'sandbox.reset',
+  'sandbox.destroyed',
+  'sandbox.failed',
+  'statement.executed',
+  'statement.rejected',
+  'statement.failed',
+  'plan.created',
+  'plan.blocked',
+  'plan.applied',
+  'plan.rejected',
+  'plan.expired',
+] as const;
+
+function requestHistory(cursor?: string): void {
+  historyLoading = true;
+  historyError = null;
+  if (!cursor) {
+    historyStale = false;
+    historyEvents = [];
+    historyPage = null;
+    historySelectedId = null;
+    historyFiltersDirty = false;
+  }
+  render();
+  const kind = historyFilters.kind;
+  const from = historyFilters.from;
+  const to = historyFilters.to;
+  const contextId = historyFilters.contextId.trim();
+  const planId = historyFilters.planId.trim();
+  vscode.postMessage({
+    type: 'historyList',
+    limit: 50,
+    ...(kind ? { kinds: [kind] } : {}),
+    ...(from ? { from } : {}),
+    ...(to ? { to } : {}),
+    ...(contextId ? { contextId } : {}),
+    ...(planId ? { planId } : {}),
+    ...(cursor ? { cursor } : {}),
+  });
+}
+
+function renderHistory(): HTMLElement {
+  const section = card(
+    'Review history',
+    'Read-only audit journal. Statement text can contain sensitive literals; row and parameter values stay out unless image capture was explicitly enabled.',
+  );
+  const page = historyPage;
+  const stats = el('div', 'stats');
+  stats.append(
+    stat('Events', page ? String(page.totalEvents) : '—'),
+    stat(
+      'Retention',
+      page ? (page.retentionDays > 0 ? `${page.retentionDays} days` : 'keep all') : '—',
+    ),
+    stat('Images', page ? (page.storeImages ? 'opt-in on' : 'off') : '—'),
+    stat('Newest', page?.newestEventAt ? formatTimestamp(page.newestEventAt) : '—'),
+  );
+  section.append(stats);
+
+  const filters = el('div', 'grid three');
+  filters.append(
+    historyKindField(),
+    historyTextField('From (UTC day)', 'date', '', 'from'),
+    historyTextField('To (UTC day)', 'date', '', 'to'),
+    historyTextField('Context ID', 'text', 'sandbox or execution context', 'contextId'),
+    historyTextField('Plan ID', 'text', 'exact plan identifier', 'planId'),
+  );
+  section.append(filters);
+
+  const actions = el('div', 'row wrap');
+  actions.append(
+    actionButton('Apply filters', 'primary', () => requestHistory()),
+    actionButton('Refresh', 'secondary', () => requestHistory()),
+    actionButton('Reset filters', 'ghost', () => {
+      historyFilters.kind = '';
+      historyFilters.from = '';
+      historyFilters.to = '';
+      historyFilters.contextId = '';
+      historyFilters.planId = '';
+      requestHistory();
+    }),
+    actionButton('Export history…', 'secondary', () =>
+      vscode.postMessage({ type: 'exportHistory' }),
+    ),
+  );
+  section.append(actions);
+
+  if (page) {
+    const diagnostics = page.diagnostics;
+    if (diagnostics.droppedEvents > 0 || diagnostics.corruptArchives > 0) {
+      const parts: string[] = [];
+      if (diagnostics.droppedEvents > 0) {
+        parts.push(
+          `${diagnostics.droppedEvents} event(s) could not be recorded; the audited operations were not affected.`,
+        );
+      }
+      if (diagnostics.corruptArchives > 0) {
+        parts.push(`${diagnostics.corruptArchives} damaged journal file(s) were archived.`);
+      }
+      section.append(el('p', 'warning', `Journal warnings: ${parts.join(' ')}`));
+    }
+    if (diagnostics.prunedEvents > 0) {
+      section.append(
+        el('p', 'muted', `${diagnostics.prunedEvents} event(s) were pruned by retention.`),
+      );
+    }
+    if (diagnostics.lastError) {
+      section.append(el('p', 'warning', `Last journal error: ${diagnostics.lastError}`));
+    }
+  }
+
+  if (historyStale) {
+    section.append(
+      el(
+        'p',
+        'warning',
+        'The history changed and the page anchor was pruned. Reload from the newest events.',
+      ),
+    );
+  }
+
+  if (historyLoading) {
+    section.append(el('p', 'muted', 'Loading review history…'));
+  } else if (historyError) {
+    const error = el('div', 'error');
+    const text = el('div', 'error-text');
+    text.append(
+      el('strong', '', historyError.code ? `${historyError.code}: ` : 'Error: '),
+      el('span', '', historyError.message),
+    );
+    const retry = el('button', 'link-button', 'Retry');
+    retry.addEventListener('click', () => requestHistory());
+    error.append(text, retry);
+    section.append(error);
+  } else if (historyEvents.length === 0) {
+    section.append(
+      el(
+        'p',
+        'muted',
+        'No review events match these filters. SequelFlow records sandboxes, statements, plans and connection lifecycle here.',
+      ),
+    );
+  }
+
+  if (historyEvents.length > 0) {
+    const list = el('div', 'history-list');
+    for (const event of historyEvents) {
+      const row = el('button', 'history-row');
+      row.type = 'button';
+      if (event.id === historySelectedId) row.classList.add('selected');
+      const main = el('div', 'history-main');
+      main.append(
+        el('span', 'history-kind', event.kind),
+        el('span', 'history-summary', historySummary(event)),
+      );
+      const meta = el('div', 'history-meta');
+      meta.append(el('span', 'mono', formatTimestamp(event.at)));
+      const context = event.contextId ?? event.sandboxId;
+      if (context) meta.append(el('span', 'mono', `context ${truncate(context, 60)}`));
+      if (event.planId) meta.append(el('span', 'mono', `plan ${truncate(event.planId, 60)}`));
+      row.append(main, meta);
+      row.addEventListener('click', () => {
+        historySelectedId = historySelectedId === event.id ? null : event.id;
+        render();
+      });
+      list.append(row);
+    }
+    section.append(list);
+    const more = el('div', 'row wrap');
+    if (page?.hasMore) {
+      more.append(
+        actionButton(
+          'Load older events',
+          'secondary',
+          () => {
+            if (page.nextCursor && !historyFiltersDirty) requestHistory(page.nextCursor);
+          },
+          historyFiltersDirty,
+        ),
+      );
+      if (historyFiltersDirty) {
+        more.append(el('span', 'muted', 'Apply filters before loading older events.'));
+      }
+    } else if (page) {
+      more.append(el('span', 'muted', 'End of the retained history.'));
+    }
+    section.append(more);
+  }
+
+  const selected = historyEvents.find((event) => event.id === historySelectedId);
+  if (selected) section.append(renderHistoryDetail(selected));
+  return section;
+}
+
+function renderHistoryDetail(event: HistoryEventView): HTMLElement {
+  const wrap = el('div', 'history-detail');
+  wrap.append(el('h3', '', 'Event detail'));
+  const detail = el('div', 'stack tight');
+  addHistoryField(detail, 'Event', event.kind);
+  addHistoryField(detail, 'Event ID', event.id);
+  addHistoryField(detail, 'Recorded', formatTimestamp(event.at));
+  addHistoryField(
+    detail,
+    'Schema version',
+    event.v === undefined ? 'legacy (v1)' : `v${String(event.v)}`,
+  );
+  if (event.sandboxId) addHistoryField(detail, 'Sandbox', event.sandboxId);
+  if (event.contextId) addHistoryField(detail, 'Context', event.contextId);
+  if (event.planId) addHistoryField(detail, 'Plan', event.planId);
+  if (event.executionId) addHistoryField(detail, 'Execution', event.executionId);
+  if (event.targetIdentity) addHistoryField(detail, 'Target identity', event.targetIdentity);
+  for (const [key, value] of Object.entries(event.data)) {
+    if (event.kind === 'statement.executed' && key === 'sql') continue;
+    addHistoryField(detail, key, detailValue(value));
+  }
+  wrap.append(detail);
+
+  if (event.kind === 'statement.executed') {
+    const sql = typeof event.data.sql === 'string' ? event.data.sql : undefined;
+    if (sql !== undefined) {
+      wrap.append(
+        el(
+          'p',
+          'muted',
+          'Statement text may contain sensitive literals. It is shown here only because this view is local.',
+        ),
+      );
+      wrap.append(el('pre', 'sql-preview', truncate(sql, 4_000)));
+      if (sql.length > 4_000) {
+        wrap.append(
+          el('p', 'muted', 'The preview above is bounded; the full text is in the journal.'),
+        );
+      }
+    }
+  }
+  if (event.kind === 'statement.rejected' || event.kind === 'statement.failed') {
+    wrap.append(
+      el(
+        'p',
+        'muted',
+        'SQL text is not recorded for rejected or failed statements. Only a fingerprint, length, stage and bounded codes are stored.',
+      ),
+    );
+  }
+
+  const planId = event.planId;
+  if (planId) {
+    const rowActions = el('div', 'row wrap');
+    rowActions.append(
+      actionButton('Check promotion status', 'secondary', () =>
+        vscode.postMessage({ type: 'promotionStatus', planId }),
+      ),
+      el('span', 'muted', 'Read-only ledger lookup. It never retries or replays a promotion.'),
+    );
+    wrap.append(rowActions);
+  }
+  return wrap;
+}
+
+function renderPromotionStatus(): HTMLElement {
+  // Only called when a status exists; the render function gates it.
+  const status = promotionStatus as PromotionStatusView;
+  const section = card(
+    'Promotion status',
+    'Read-only ledger result. SequelFlow never infers an outcome or retries from this view.',
+  );
+  const head = el('div', 'row wrap');
+  head.append(badge(status.status, promotionBadgeClass(status.status)));
+  head.append(el('span', 'mono', status.planId));
+  section.append(head);
+  section.append(el('p', '', status.message));
+  const detail = el('div', 'stack tight');
+  addHistoryField(
+    detail,
+    'Resolved against target',
+    status.resolvedAgainstTarget ? 'yes (confirmed by the target)' : 'no',
+  );
+  if (status.xid) addHistoryField(detail, 'Transaction id', status.xid);
+  if (status.targetIdentity) addHistoryField(detail, 'Target identity', status.targetIdentity);
+  if (status.sandboxId) addHistoryField(detail, 'Sandbox', status.sandboxId);
+  if (status.startedAt) addHistoryField(detail, 'Started', formatTimestamp(status.startedAt));
+  if (status.updatedAt) addHistoryField(detail, 'Updated', formatTimestamp(status.updatedAt));
+  if (status.finishedAt) addHistoryField(detail, 'Finished', formatTimestamp(status.finishedAt));
+  if (status.resolvedAt) addHistoryField(detail, 'Resolved', formatTimestamp(status.resolvedAt));
+  if (status.errorCode) addHistoryField(detail, 'Error code', status.errorCode);
+  if (status.summary) {
+    addHistoryField(
+      detail,
+      'Changes',
+      `${status.summary.inserts} insert(s) · ${status.summary.updates} update(s) · ${status.summary.deletes} delete(s)`,
+    );
+  }
+  section.append(detail);
+  if (status.status === 'unknown') {
+    const warning = el('div', 'blockers');
+    warning.append(el('h3', '', 'Reconciliation required'));
+    warning.append(
+      el(
+        'p',
+        'error-line',
+        'The target transaction outcome is unknown. Do not replay or retry this plan automatically; the commit may have succeeded.',
+      ),
+    );
+    warning.append(
+      el(
+        'p',
+        'muted',
+        'Resolution requires a separately reviewed reconciliation. This view only reports the ledger.',
+      ),
+    );
+    section.append(warning);
+  }
+  return section;
+}
+
+function promotionBadgeClass(status: string): string {
+  switch (status) {
+    case 'committed':
+    case 'resolved-committed':
+      return 'pill-ok';
+    case 'not-found':
+      return '';
+    case 'aborted':
+    case 'resolved-aborted':
+    case 'pending':
+    case 'unknown':
+      return 'pill-warn';
+    default:
+      return 'pill-warn';
+  }
+}
+
+function historyKindField(): HTMLElement {
+  const field = el('label', 'field');
+  field.append(el('span', '', 'Event type'));
+  const select = el('select');
+  const all = el('option', '', 'All events');
+  all.value = '';
+  all.selected = historyFilters.kind === '';
+  select.append(all);
+  for (const kind of HISTORY_KINDS) {
+    const option = el('option', '', kind);
+    option.value = kind;
+    option.selected = historyFilters.kind === kind;
+    select.append(option);
+  }
+  select.addEventListener('change', () => {
+    historyFilters.kind = select.value;
+    historyFiltersDirty = true;
+  });
+  field.append(select);
+  return field;
+}
+
+function historyTextField(
+  label: string,
+  type: 'text' | 'date',
+  placeholder: string,
+  key: 'from' | 'to' | 'contextId' | 'planId',
+): HTMLElement {
+  const field = el('label', 'field');
+  field.append(el('span', '', label));
+  const input = el('input');
+  input.type = type;
+  input.value = historyFilters[key];
+  if (placeholder) input.placeholder = placeholder;
+  input.addEventListener('input', () => {
+    historyFilters[key] = input.value;
+    historyFiltersDirty = true;
+  });
+  field.append(input);
+  return field;
+}
+
+function historySummary(event: HistoryEventView): string {
+  const data = event.data;
+  const provider = str(data.provider) ?? str(data.engine) ?? 'sandbox';
+  switch (event.kind) {
+    case 'connection.opened':
+    case 'connection.closed':
+    case 'connection.failed': {
+      const endpoint = `${str(data.database) ?? '?'}@${str(data.host) ?? '?'}${
+        typeof data.port === 'number' ? `:${String(data.port)}` : ''
+      }`;
+      if (event.kind === 'connection.opened') {
+        return `${str(data.purpose) ?? 'connection'} opened · ${endpoint}${
+          data.readOnly === true ? ' · read-only' : ''
+        }`;
+      }
+      if (event.kind === 'connection.failed') {
+        return `${str(data.purpose) ?? 'connection'} ${str(data.stage) ?? 'connection'} failed · ${endpoint} · ${
+          str(data.code) ?? 'error'
+        }`;
+      }
+      return `${str(data.purpose) ?? 'connection'} closed · ${endpoint}`;
+    }
+    case 'sandbox.created':
+      return `${provider} sandbox · ${numberText(data.tables)} table(s), ${numberText(
+        data.rows,
+      )} row(s)${data.partial === true ? ' · partial' : ''}`;
+    case 'sandbox.reset':
+    case 'sandbox.destroyed': {
+      const outcome = str(data.outcome) ?? 'done';
+      const code = str(data.code);
+      return `${provider} ${event.kind === 'sandbox.reset' ? 'reset' : 'destroyed'} ${outcome}${
+        code ? ` · ${code}` : ''
+      }`;
+    }
+    case 'sandbox.failed':
+      return `${provider} creation failed at ${str(data.stage) ?? 'setup'} · ${
+        str(data.code) ?? 'error'
+      }`;
+    case 'statement.executed':
+      return `${str(data.statementType) ?? 'statement'} · ${str(data.category) ?? '?'}/${
+        str(data.risk) ?? '?'
+      } · ${numberText(data.changes)} change(s)${data.readOnly === true ? ' · read-only' : ''}`;
+    case 'statement.rejected':
+      return `${str(data.statementType) ?? 'statement'} rejected at ${
+        str(data.stage) ?? 'policy'
+      }${str(data.code) ? ` · ${str(data.code)}` : ''}`;
+    case 'statement.failed':
+      return `${str(data.statementType) ?? 'statement'} failed at ${
+        str(data.stage) ?? 'execution'
+      }${str(data.code) ? ` · ${str(data.code)}` : ''}`;
+    case 'plan.created':
+    case 'plan.blocked':
+    case 'plan.applied': {
+      const steps = data.steps;
+      const counts =
+        steps && typeof steps === 'object'
+          ? `${numberText((steps as Record<string, unknown>).inserts)}I/${numberText(
+              (steps as Record<string, unknown>).updates,
+            )}U/${numberText((steps as Record<string, unknown>).deletes)}D`
+          : '';
+      return `plan ${event.kind.slice('plan.'.length)} · ${counts}`.trim();
+    }
+    case 'plan.rejected':
+      return `plan rejected · ${str(data.code) ?? 'error'}`;
+    case 'plan.expired':
+      return 'plan expired';
+    default:
+      return event.kind;
+  }
+}
+
+function addHistoryField(container: HTMLElement, label: string, value: string): void {
+  const row = el('div', 'history-field');
+  row.append(el('span', 'muted', label), el('span', 'mono', truncate(value, 4_000)));
+  container.append(row);
+}
+
+function detailValue(value: unknown): string {
+  if (value === null) return 'null';
+  if (typeof value === 'string') return value;
+  if (typeof value === 'number' || typeof value === 'boolean') return String(value);
+  return displayValue(value);
+}
+
+function str(value: unknown): string | undefined {
+  return typeof value === 'string' && value.length > 0 ? value : undefined;
+}
+
+function numberText(value: unknown): string {
+  return typeof value === 'number' ? String(value) : '0';
+}
+
+function formatTimestamp(value: string): string {
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? value : date.toLocaleString();
 }
 
 function card(title: string, subtitle: string): HTMLElement {

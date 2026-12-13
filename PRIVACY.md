@@ -12,6 +12,9 @@ hosted service.
 | Selected source/target profile IDs                               | VS Code workspace state                   | Convenience only.                                                                               |
 | Sandbox data (schema and copied rows)                            | In-memory inside the local agent / PGlite | Disposed when the sandbox or agent is closed.                                                   |
 | Promotion plans and captured changes                             | In-memory inside the local agent          | Bounded and discarded after apply, reset, destroy, or agent exit.                               |
+| Promotion ledger (`promotion-ledger.jsonl`)                      | VS Code extension storage                 | Append-only attempt records (plan id, digests, target identity, xid, status). Never pruned.     |
+| Review history (`review-history.jsonl`)                          | VS Code extension storage                 | Append-only journal of sandboxes, statements, connections and plans. Pruned by age (90 days).   |
+| A history export you request                                     | The file you choose in the save dialog    | Contains the journal and ledger, including statement text that may contain SQL literals.        |
 
 ## Network activity
 
@@ -36,3 +39,8 @@ The extension bundles or depends on open-source packages (`libpg-query`, `pg`, `
 Remove a profile with **SequelFlow: Remove Connection Profile**; this deletes its metadata and its
 password from `SecretStorage`. Uninstalling the extension removes the extension; VS Code may retain
 workspace state until the workspace is cleared.
+
+The review history and promotion ledger are files in extension storage and are not removed by a command.
+Delete `review-history.jsonl` and `promotion-ledger.jsonl` from the extension's storage directory if you
+need them gone. Deleting the ledger discards the only local evidence of an unresolved promotion attempt;
+check `promotion.status` first if an attempt is unknown.

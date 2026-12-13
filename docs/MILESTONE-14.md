@@ -107,7 +107,8 @@ Rules:
 ### Extension wiring
 
 `AgentClient` passes `SEQUELFLOW_LEDGER_PATH` to the spawned agent; `extension.ts` sets it under
-`context.globalStorageUri`. The UI does not yet expose the status method (see residual gaps).
+`context.globalStorageUri`. The UI does not yet expose the status method (see residual gaps). Milestone
+16 later added a read-only Promotion Status view that calls this method without a target connection.
 
 ## Proof
 

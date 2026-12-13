@@ -491,6 +491,85 @@ select:focus {
   font-size: 12px;
 }
 
+.history-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 10px;
+}
+
+.history-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  color: inherit;
+  background: color-mix(in srgb, currentColor 4%, transparent);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.history-row:hover {
+  border-color: color-mix(in srgb, currentColor 18%, transparent);
+}
+
+.history-row.selected {
+  border-color: var(--vscode-focusBorder);
+}
+
+.history-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.history-kind {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--vscode-descriptionForeground);
+}
+
+.history-summary {
+  overflow-wrap: anywhere;
+}
+
+.history-meta {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 2px;
+  color: var(--vscode-descriptionForeground);
+  font-size: 11px;
+  text-align: right;
+}
+
+.history-detail {
+  margin-top: 12px;
+  padding: 12px;
+  border: 1px solid color-mix(in srgb, currentColor 12%, transparent);
+  border-radius: 8px;
+  background: color-mix(in srgb, currentColor 3%, transparent);
+}
+
+.history-field {
+  display: grid;
+  grid-template-columns: minmax(120px, 180px) 1fr;
+  gap: 8px;
+}
+
+.history-field > span:first-child {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+
 @media (max-width: 560px) {
   .app {
     padding: 12px 10px 40px;
@@ -502,5 +581,16 @@ select:focus {
 
   .table-row {
     grid-template-columns: 1fr;
+  }
+
+  .history-row,
+  .history-field {
+    flex-direction: column;
+    grid-template-columns: 1fr;
+  }
+
+  .history-meta {
+    align-items: flex-start;
+    text-align: left;
   }
 }

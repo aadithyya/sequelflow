@@ -257,12 +257,21 @@ These are areas that have **not** been verified in the development environment:
   ledger snapshot to `pending` and resolves it through `pg_xact_status` on PGlite. A real lost `COMMIT`
   on a native server, and the server's handling of very old or future xids, were not observed.
 - **No VS Code binary or Extension Development Host was available.** Activation, command wiring,
-  webview rendering, CSP behavior, and `SecretStorage` interactions are typechecked and bundled but
-  not exercised in a running editor.
+  webview rendering (including the History view and Promotion Status card), CSP behavior, and
+  `SecretStorage` interactions are typechecked and bundled but not exercised in a running editor.
 - **The review history was verified only on the embedded engine and in the packaged agent.**
   `test/history.test.ts`, `test/agent-e2e.test.ts`, and `npm run verify:vsix` prove the journal, its
-  retention, its corruption handling, and its export against PGlite. The export command, the save
-  dialog, and the settings notice were not exercised inside a VS Code host.
+  paging and cursor, its filters, its retention, its corruption handling, and its export against
+  PGlite. The History view, the Export button, the save dialog, and the settings notice were not
+  exercised inside a VS Code host. A page is computed by scanning the already-parsed journal in
+  memory; the file is capped at 64 MiB, so a page never re-reads the file, but a filter that matches
+  nothing still scans every retained event. Diagnostics are per agent process and reset when it
+  restarts. One agent process per history file is assumed; concurrent tail repair or retention
+  rewrite from two agents is not locked.
+- **Rejected and failed statements are journaled without their SQL text.** A `statement.rejected` or
+  `statement.failed` event stores a truncated SHA-256 fingerprint, the SQL length, the stage, the code,
+  and bounded reason codes. That is enough to correlate events and see why a statement did not run,
+  but it is not the statement. Statements that did execute keep their text, as they did in Milestone 15.
 - **No Docker was available.** The Docker path is not implemented, not merely untested.
 
 See [STATUS.md](STATUS.md) for the exact matrix, [MILESTONE-1.md](MILESTONE-1.md) for the hardening
@@ -272,7 +281,9 @@ acceptance report, [MILESTONE-2.md](MILESTONE-2.md) for provider fidelity and co
 [MILESTONE-10.md](MILESTONE-10.md) for exact numeric arrays,
 [MILESTONE-13.md](MILESTONE-13.md) for plan coverage and partial snapshots, and
 [MILESTONE-14.md](MILESTONE-14.md) for the durable promotion ledger and commit-status resolution, and
-[MILESTONE-15.md](MILESTONE-15.md) for the review history, its retention, and its export.
+[MILESTONE-15.md](MILESTONE-15.md) for the review history, its retention, and its export, and
+[MILESTONE-16.md](MILESTONE-16.md) for history paging, lifecycle events, the History view, and the
+read-only promotion-status surface.
 
 ## Operational
 

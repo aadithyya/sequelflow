@@ -62,6 +62,11 @@ export class ConnectionManager {
     }
   }
 
+  /** The open connection, or undefined when there is none. */
+  find(id: string): OpenConnection | undefined {
+    return this.connections.get(id);
+  }
+
   get(id: string): OpenConnection {
     const connection = this.connections.get(id);
     if (!connection) {

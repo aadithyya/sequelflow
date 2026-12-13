@@ -27,6 +27,8 @@ export const connectionConfigSchema = z.object({
 
 const passwordSchema = z.string().max(10_000);
 const idSchema = z.string().min(1).max(200);
+/** A UTC calendar day filter, `YYYY-MM-DD`. */
+const historyDaySchema = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
 
 /**
  * Declared fidelity of the engine that executes sandbox statements. This is
@@ -439,23 +441,58 @@ const promotionStatusResultSchema = z.object({
   message: z.string().max(2000),
 });
 
+export const historyEventKindSchema = z.enum([
+  'sandbox.created',
+  'sandbox.reset',
+  'sandbox.destroyed',
+  'sandbox.failed',
+  'connection.opened',
+  'connection.failed',
+  'connection.closed',
+  'statement.executed',
+  'statement.rejected',
+  'statement.failed',
+  'plan.created',
+  'plan.blocked',
+  'plan.applied',
+  'plan.rejected',
+  'plan.expired',
+]);
+
 const historyEventSchema = z.object({
   id: z.string().min(1).max(100),
-  kind: z.enum([
-    'sandbox.created',
-    'statement.executed',
-    'plan.created',
-    'plan.blocked',
-    'plan.applied',
-    'plan.rejected',
-    'plan.expired',
-  ]),
+  kind: historyEventKindSchema,
   at: z.string().max(100),
+  /** Envelope schema version. Missing means the Milestone 15 envelope. */
+  v: z.number().int().min(1).max(2).optional(),
   sandboxId: z.string().max(200).optional(),
   planId: z.string().max(200).optional(),
   executionId: z.string().max(200).optional(),
+  contextId: z.string().max(200).optional(),
   targetIdentity: z.string().max(128).optional(),
   data: z.record(z.string(), jsonSafeSchema),
+});
+
+const historyDiagnosticsSchema = z.object({
+  droppedEvents: z.number().int().min(0),
+  corruptArchives: z.number().int().min(0),
+  prunedEvents: z.number().int().min(0),
+  lastError: z.string().max(200).optional(),
+});
+
+const historyListResultSchema = z.object({
+  events: z.array(historyEventSchema),
+  hasMore: z.boolean(),
+  nextCursor: z.string().max(512).optional(),
+  /** The cursor's anchor was pruned; restart from the newest events. */
+  staleCursor: z.boolean(),
+  totalEvents: z.number().int().min(0),
+  scanned: z.number().int().min(0),
+  retentionDays: z.number().int().min(0),
+  storeImages: z.boolean(),
+  oldestEventAt: z.string().max(100).optional(),
+  newestEventAt: z.string().max(100).optional(),
+  diagnostics: historyDiagnosticsSchema,
 });
 
 const historyExportResultSchema = z.object({
@@ -483,12 +520,7 @@ const historyExportResultSchema = z.object({
       summary: promotionSummarySchema,
     }),
   ),
-  diagnostics: z.object({
-    droppedEvents: z.number().int().min(0),
-    corruptArchives: z.number().int().min(0),
-    prunedEvents: z.number().int().min(0),
-    lastError: z.string().max(200).optional(),
-  }),
+  diagnostics: historyDiagnosticsSchema,
 });
 
 /**
@@ -511,8 +543,15 @@ export const methodResultSchemas = {
     }),
   }),
   'connection.test': connectionTestResultSchema,
-  'connection.open': connectionTestResultSchema.extend({ readOnly: z.boolean() }),
-  'connection.close': z.object({ closed: z.literal(true) }),
+  'connection.open': connectionTestResultSchema.extend({
+    readOnly: z.boolean(),
+    /** Present only when the audit journal could not record the open. */
+    warnings: z.array(z.string()).optional(),
+  }),
+  'connection.close': z.object({
+    closed: z.literal(true),
+    warnings: z.array(z.string()).optional(),
+  }),
   'schema.introspect': schemaSnapshotInfoSchema,
   'sandbox.create': z.object({
     sandboxId: z.string().min(1),
@@ -539,11 +578,15 @@ export const methodResultSchemas = {
     tables: z.array(tableInfoSchema),
     provider: sandboxProviderDescriptorSchema,
   }),
-  'sandbox.destroy': z.object({ destroyed: z.literal(true) }),
+  'sandbox.destroy': z.object({
+    destroyed: z.literal(true),
+    warnings: z.array(z.string()).optional(),
+  }),
   'promotion.plan': promotionPlanSchema,
   'promotion.apply': promotionApplyResultSchema,
   'promotion.status': promotionStatusResultSchema,
   'history.export': historyExportResultSchema,
+  'history.list': historyListResultSchema,
   cancel: z.object({
     cancelled: z.boolean(),
     sandboxId: z.string().optional(),
@@ -647,6 +690,21 @@ export const methodSchemas = {
       limit: z.number().int().min(1).max(50_000).optional(),
     })
     .strict(),
+  'history.list': z
+    .object({
+      limit: z.number().int().min(1).max(100).optional(),
+      cursor: z.string().min(1).max(512).optional(),
+      kinds: z.array(historyEventKindSchema).min(1).max(15).optional(),
+      from: historyDaySchema.optional(),
+      to: historyDaySchema.optional(),
+      contextId: z.string().min(1).max(200).optional(),
+      planId: z.string().min(1).max(200).optional(),
+    })
+    .strict()
+    .refine((value) => !value.from || !value.to || value.from <= value.to, {
+      message: 'The start of the date range must not be after its end.',
+      path: ['from'],
+    }),
   cancel: z.object({ requestId: idSchema }).strict(),
   shutdown: z.object({}).strict(),
 } as const satisfies Record<MethodName, z.ZodTypeAny>;

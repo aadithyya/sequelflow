@@ -66,7 +66,12 @@ afterEach(async () => {
 });
 
 async function start(
-  options: { ledgerPath?: string; historyStoreImages?: boolean; planTtlMs?: number } = {},
+  options: {
+    ledgerPath?: string;
+    historyPath?: string;
+    historyStoreImages?: boolean;
+    planTtlMs?: number;
+  } = {},
 ): Promise<Running> {
   const sourceDb = new PGlite();
   const targetDb = new PGlite();
@@ -83,7 +88,8 @@ async function start(
     path.join(process.cwd(), 'test', '.tmp', 'ledger', `ledger-${randomUUID()}.jsonl`);
   // Each test gets its own history journal; the default places it beside the
   // ledger, and the ledger directory is shared by all test runs.
-  const historyPath = path.join(path.dirname(ledgerPath), `history-${randomUUID()}.jsonl`);
+  const historyPath =
+    options.historyPath ?? path.join(path.dirname(ledgerPath), `history-${randomUUID()}.jsonl`);
   const server = new AgentServer({
     workerPath,
     ledgerPath,
@@ -729,5 +735,321 @@ describe('agent protocol against PostgreSQL wire protocol', () => {
     expect(blocked?.planId).toBe(plan.id);
     expect(Array.isArray(blocked?.data.blockers)).toBe(true);
     expect((blocked?.data.blockers as string[]).length).toBeGreaterThan(0);
+  }, 90_000);
+
+  interface HistoryPageResult {
+    events: Array<{
+      id: string;
+      kind: string;
+      at: string;
+      v?: number;
+      planId?: string;
+      sandboxId?: string;
+      contextId?: string;
+      data: Record<string, unknown>;
+    }>;
+    hasMore: boolean;
+    nextCursor?: string;
+    staleCursor: boolean;
+    totalEvents: number;
+    diagnostics: { droppedEvents: number; lastError?: string };
+  }
+
+  it('pages the review history and journals connection and sandbox lifecycle', async () => {
+    const fx = await start();
+    await applyOneUpdate(fx);
+    await fx.call('connection.close', { connectionId: 'src' });
+    await fx.call('sandbox.destroy', { sandboxId: 'sbx_1' });
+
+    const first = (await fx.call('history.list', { limit: 2 })) as HistoryPageResult;
+    expect(first.events).toHaveLength(2);
+    expect(first.hasMore).toBe(true);
+    expect(first.nextCursor).toBeDefined();
+    expect(first.staleCursor).toBe(false);
+
+    const rest = (await fx.call('history.list', {
+      limit: 100,
+      cursor: first.nextCursor,
+    })) as HistoryPageResult;
+    const all = [...first.events, ...rest.events];
+    const kinds = all.map((event) => event.kind);
+    for (const expected of [
+      'connection.opened',
+      'connection.closed',
+      'sandbox.created',
+      'sandbox.destroyed',
+      'statement.executed',
+      'plan.created',
+      'plan.applied',
+    ]) {
+      expect(kinds).toContain(expected);
+    }
+    const times = all.map((event) => event.at);
+    expect(times).toEqual([...times].sort().reverse());
+    expect(all.every((event) => event.v === 2)).toBe(true);
+  }, 90_000);
+
+  it('journals rejected and failed statements without SQL text', async () => {
+    const fx = await start();
+    const sourceConfig = splitAddress(fx.sourceServer.getServerConn());
+    await fx.call('connection.open', {
+      connectionId: 'src',
+      purpose: 'source',
+      config: config(sourceConfig),
+      password: '',
+    });
+    await fx.call('sandbox.create', {
+      sandboxId: 'sbx_1',
+      sourceConnectionId: 'src',
+      options: { dataMode: 'none' },
+    });
+
+    await expect(
+      fx.call('sandbox.execute', {
+        sandboxId: 'sbx_1',
+        contextId: 'ctx_policy',
+        sql: "copy app.users to program 'echo pwned'",
+        explicitRun: true,
+      }),
+    ).rejects.toMatchObject({ code: 'POLICY_BLOCKED' });
+    await expect(
+      fx.call('sandbox.execute', {
+        sandboxId: 'sbx_1',
+        contextId: 'ctx_parse',
+        sql: 'not valid sql !!!',
+      }),
+    ).rejects.toMatchObject({ code: 'POLICY_BLOCKED' });
+    await expect(
+      fx.call('sandbox.execute', {
+        sandboxId: 'sbx_1',
+        contextId: 'ctx_fail',
+        sql: 'select * from app.missing_table',
+      }),
+    ).rejects.toBeTruthy();
+
+    const rejected = (await fx.call('history.list', {
+      kinds: ['statement.rejected'],
+      limit: 50,
+    })) as HistoryPageResult;
+    expect(rejected.events).toHaveLength(2);
+    expect(rejected.events.map((event) => event.data.stage).sort()).toEqual(['parse', 'policy']);
+    expect(rejected.events.find((event) => event.data.stage === 'policy')?.data.code).toBe(
+      'POLICY_BLOCKED',
+    );
+    expect(rejected.events.find((event) => event.data.stage === 'parse')?.data.code).toBe(
+      'PARSE_FAILED',
+    );
+
+    const failed = (await fx.call('history.list', {
+      kinds: ['statement.failed'],
+      limit: 50,
+    })) as HistoryPageResult;
+    expect(failed.events).toHaveLength(1);
+    expect(failed.events[0]?.data.stage).toBe('database');
+    expect(String(failed.events[0]?.data.sqlFingerprint)).toMatch(/^[a-f0-9]{32}$/);
+
+    // Neither rejected nor failed statements write SQL text by default.
+    for (const event of [...rejected.events, ...failed.events]) {
+      expect(event.data.sql).toBeUndefined();
+      expect(typeof event.data.sqlLength).toBe('number');
+    }
+    const serialized = JSON.stringify([rejected, failed]);
+    expect(serialized).not.toContain('copy app.users to program');
+    expect(serialized).not.toContain('app.missing_table');
+    expect(serialized).not.toContain('not valid sql');
+  }, 90_000);
+
+  it('journals a sandbox creation failure', async () => {
+    const fx = await start();
+    const sourceConfig = splitAddress(fx.sourceServer.getServerConn());
+    await fx.call('connection.open', {
+      connectionId: 'src',
+      purpose: 'source',
+      config: config(sourceConfig),
+      password: '',
+    });
+    await expect(
+      fx.call('sandbox.create', {
+        sandboxId: 'sbx_bad',
+        sourceConnectionId: 'src',
+        options: { dataMode: 'selected', tables: ['app.missing_table'] },
+      }),
+    ).rejects.toMatchObject({ code: 'SNAPSHOT_FAILED' });
+
+    const page = (await fx.call('history.list', {
+      kinds: ['sandbox.failed'],
+    })) as HistoryPageResult;
+    expect(page.events).toHaveLength(1);
+    expect(page.events[0]?.sandboxId).toBe('sbx_bad');
+    expect(page.events[0]?.data).toMatchObject({
+      stage: 'snapshot',
+      code: 'SNAPSHOT_FAILED',
+      dataMode: 'selected',
+    });
+  }, 90_000);
+
+  it('journals sandbox reset and destroy failures and still reports failure', async () => {
+    const fx = await start();
+    const sourceConfig = splitAddress(fx.sourceServer.getServerConn());
+    await fx.call('connection.open', {
+      connectionId: 'src',
+      purpose: 'source',
+      config: config(sourceConfig),
+      password: '',
+    });
+    await fx.call('sandbox.create', {
+      sandboxId: 'sbx_1',
+      sourceConnectionId: 'src',
+      options: { dataMode: 'none' },
+    });
+
+    const internals = fx.server as unknown as {
+      sandboxes: Map<string, { session: { close: () => Promise<void> } }>;
+    };
+    const record = internals.sandboxes.get('sbx_1');
+    if (!record) throw new Error('sandbox record missing');
+    const originalClose = record.session.close.bind(record.session);
+    record.session.close = async () => {
+      throw new Error('simulated close failure');
+    };
+
+    await expect(fx.call('sandbox.reset', { sandboxId: 'sbx_1' })).rejects.toMatchObject({
+      code: 'OPERATION_FAILED',
+    });
+    await expect(fx.call('sandbox.destroy', { sandboxId: 'sbx_1' })).rejects.toMatchObject({
+      code: 'OPERATION_FAILED',
+    });
+
+    const resets = (await fx.call('history.list', {
+      kinds: ['sandbox.reset'],
+    })) as HistoryPageResult;
+    const destroyed = (await fx.call('history.list', {
+      kinds: ['sandbox.destroyed'],
+    })) as HistoryPageResult;
+    expect(resets.events.at(-1)?.data).toMatchObject({ outcome: 'failed' });
+    expect(destroyed.events.at(-1)?.data).toMatchObject({ outcome: 'failed' });
+
+    record.session.close = originalClose;
+    await originalClose();
+  }, 90_000);
+
+  it('journals a failed connection test without credentials', async () => {
+    const fx = await start();
+    await expect(
+      fx.call('connection.test', {
+        config: {
+          host: '127.0.0.1',
+          port: 9,
+          database: 'postgres',
+          user: 'postgres',
+          sslMode: 'disable',
+          connectTimeoutMs: 1_000,
+        },
+        password: 'super-secret-password',
+      }),
+    ).rejects.toMatchObject({ code: 'CONNECTION_FAILED' });
+
+    const page = (await fx.call('history.list', {
+      kinds: ['connection.failed'],
+    })) as HistoryPageResult;
+    expect(page.events).toHaveLength(1);
+    expect(page.events[0]?.data).toMatchObject({ stage: 'test', code: 'CONNECTION_FAILED' });
+    expect(JSON.stringify(page)).not.toContain('super-secret-password');
+  }, 90_000);
+
+  it('does not fail a connection open when the journal cannot be written', async () => {
+    const dir = path.join(process.cwd(), 'test', '.tmp', 'history-blocker', randomUUID());
+    await mkdir(dir, { recursive: true });
+    const blocker = path.join(dir, 'blocker');
+    await writeFile(blocker, 'not a directory', 'utf8');
+    const fx = await start({ historyPath: path.join(blocker, 'review-history.jsonl') });
+    const sourceConfig = splitAddress(fx.sourceServer.getServerConn());
+    const opened = (await fx.call('connection.open', {
+      connectionId: 'src',
+      purpose: 'source',
+      config: config(sourceConfig),
+      password: '',
+    })) as { readOnly: boolean; warnings?: string[] };
+    expect(opened.readOnly).toBe(true);
+    expect(opened.warnings?.length).toBeGreaterThan(0);
+
+    const page = (await fx.call('history.list', {})) as HistoryPageResult;
+    expect(page.events).toEqual([]);
+    expect(page.diagnostics.droppedEvents).toBeGreaterThan(0);
+    expect(page.diagnostics.lastError).toBeDefined();
+  }, 90_000);
+
+  it('reports promotion status without mutating the ledger, history, or target', async () => {
+    const fx = await start();
+    const { planId } = await applyOneUpdate(fx);
+    const ledgerBefore = await readFile(fx.ledgerPath, 'utf8');
+    const rowsBefore = await fx.targetDb.query<{ name: string }>(
+      'select name from app.users order by id',
+    );
+
+    const first = (await fx.call('promotion.status', { planId })) as Record<string, unknown>;
+    const second = (await fx.call('promotion.status', { planId })) as Record<string, unknown>;
+    expect(first).toMatchObject({ status: 'committed', resolvedAgainstTarget: false });
+    expect(second).toEqual(first);
+
+    expect(await readFile(fx.ledgerPath, 'utf8')).toBe(ledgerBefore);
+    const rowsAfter = await fx.targetDb.query<{ name: string }>(
+      'select name from app.users order by id',
+    );
+    expect(rowsAfter.rows).toEqual(rowsBefore.rows);
+
+    const applied = (await fx.call('history.list', {
+      kinds: ['plan.applied'],
+    })) as HistoryPageResult;
+    expect(applied.events.filter((event) => event.planId === planId)).toHaveLength(1);
+  }, 90_000);
+
+  it('reports an unconfirmed ledger outcome as unknown instead of inferring a commit', async () => {
+    const fx = await start();
+    const record = {
+      planId: 'promo_unconfirmed',
+      planDigest: 'a'.repeat(64),
+      targetIdentity: 'sha256:unknown-target',
+      sandboxId: 'sbx_unknown',
+      summary: { inserts: 0, updates: 1, deletes: 0, total: 1 },
+      coverageExecutions: 1,
+      status: 'unknown',
+      attempts: 1,
+      startedAt: '2026-06-01T00:00:00.000Z',
+      updatedAt: '2026-06-01T00:00:01.000Z',
+      resolvedAgainstTarget: false,
+    };
+    await appendFile(fx.ledgerPath, `${JSON.stringify(record)}\n`, 'utf8');
+    const before = await readFile(fx.ledgerPath, 'utf8');
+
+    const status = (await fx.call('promotion.status', {
+      planId: record.planId,
+    })) as Record<string, unknown>;
+    expect(status).toMatchObject({
+      planId: record.planId,
+      status: 'unknown',
+      resolvedAgainstTarget: false,
+      sandboxId: record.sandboxId,
+    });
+    expect(status.xid).toBeUndefined();
+    expect(String(status.message)).toContain('cannot be confirmed');
+    // A read-only lookup cannot silently resolve or rewrite the record.
+    expect(await readFile(fx.ledgerPath, 'utf8')).toBe(before);
+  }, 90_000);
+
+  it('rejects an invalid history cursor and an inverted range without failing the agent', async () => {
+    const fx = await start();
+    await applyOneUpdate(fx);
+
+    await expect(fx.call('history.list', { cursor: '%%%' })).rejects.toMatchObject({
+      code: 'HISTORY_CURSOR_INVALID',
+    });
+    await expect(
+      fx.call('history.list', { from: '2026-06-02', to: '2026-06-01' }),
+    ).rejects.toMatchObject({ code: 'INVALID_REQUEST' });
+
+    const page = (await fx.call('history.list', { limit: 1 })) as HistoryPageResult;
+    expect(page.events).toHaveLength(1);
+    expect(page.totalEvents).toBeGreaterThan(1);
   }, 90_000);
 });

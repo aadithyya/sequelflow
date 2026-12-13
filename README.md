@@ -97,10 +97,13 @@ the Marketplace publisher ID you control, and review [docs/STATUS.md](docs/STATU
    touched; if the commit outcome is ever unknown, `promotion.status` can confirm it against the
    target's transaction log instead of guessing.
 8. **Audit what happened.** Every review step is appended to a local review history: the sandbox that was
-   created, each statement that ran with its risk class and change count, each plan that was built or
-   blocked (with reasons), and each plan that was applied, rejected or expired. Row values are **not**
-   recorded unless you enable `sequelflow.history.storeImages`. Run **SequelFlow: Export Review History**
-   to write the history and the promotion ledger to a JSON file you choose.
+   created, each statement that ran with its risk class and change count, connection lifecycle, each
+   plan that was built or blocked (with reasons), and each plan that was applied, rejected or expired.
+   Statements that were refused or failed are recorded with a fingerprint and stage, not their SQL text.
+   Row values are **not** recorded unless you enable `sequelflow.history.storeImages`. Open the
+   **Review history** card to filter and page through the journal, inspect one event, export it through
+   a save dialog, or check a plan's read-only promotion status. An unknown commit outcome is shown with
+   a reconciliation warning; the view never retries or replays a promotion.
 
 ## What can be promoted
 
@@ -159,10 +162,14 @@ Read [SECURITY.md](SECURITY.md), [PRIVACY.md](PRIVACY.md), and
 SECURITY.md.
 
 The review history is local to your machine at `<globalStorage>/review-history.jsonl` and keeps 90 days
-by default (`sequelflow.history.retentionDays`, `0` keeps everything). It records statement text — which
-can contain SQL literals — and never parameter values, connection strings, or credentials. Captured
-before/after row images are stored only when you opt in with `sequelflow.history.storeImages`, and are
-omitted with a recorded reason when a change set exceeds the per-statement budget.
+by default (`sequelflow.history.retentionDays`, `0` keeps everything). It records statement text for
+statements that executed — which can contain SQL literals — and never parameter values, connection
+strings, or credentials. Rejected and failed statements record a SHA-256 fingerprint, length, stage and
+codes instead of their SQL. Connection events record the host, port, database and purpose, never a
+password. Captured before/after row images are stored only when you opt in with
+`sequelflow.history.storeImages`, and are omitted with a recorded reason when a change set exceeds the
+per-statement budget. Export writes the journal and ledger to a JSON file you choose; SequelFlow does
+not delete history files for you, so remove them from extension storage if you need them gone.
 
 ## Limitations
 

@@ -401,6 +401,35 @@ try {
     history.promotions.some((entry) => entry.planId === plan.id && entry.status === 'committed'),
     'packaged agent did not export the promotion ledger record',
   );
+
+  // The History view pages through the same journal with an opaque cursor.
+  const firstPage = await call('history.list', { limit: 3 });
+  assert(firstPage.events.length === 3, 'history.list did not honour the page size');
+  assert(
+    firstPage.hasMore === true && typeof firstPage.nextCursor === 'string',
+    'history.list did not report more events and a cursor',
+  );
+  assert(firstPage.staleCursor === false, 'history.list marked a fresh cursor stale');
+  const newestFirst = firstPage.events.map((event) => event.at);
+  assert(
+    JSON.stringify(newestFirst) === JSON.stringify([...newestFirst].sort().reverse()),
+    'history.list did not return newest events first',
+  );
+  const rest = await call('history.list', { limit: 100, cursor: firstPage.nextCursor });
+  const firstIds = new Set(firstPage.events.map((event) => event.id));
+  assert(
+    rest.events.every((event) => !firstIds.has(event.id)),
+    'history.list repeated an event across pages',
+  );
+  const openedFilter = await call('history.list', { kinds: ['connection.opened'] });
+  assert(
+    openedFilter.events.some((event) => event.kind === 'connection.opened'),
+    'history.list did not return the filtered connection event',
+  );
+  assert(
+    openedFilter.events.every((event) => event.v === 2),
+    'packaged agent did not stamp the current history envelope',
+  );
   const targetRows = await targetDb.query('select name from app.users where id = 1');
   assert(targetRows.rows[0]?.name === 'Augusta', 'promotion did not reach the target database');
   let replayBlocked = false;

@@ -13,7 +13,10 @@ describe('protocol method typing', () => {
   });
 
   it('types a result by its method', () => {
-    expectTypeOf<MethodResult<'sandbox.destroy'>>().toEqualTypeOf<{ destroyed: true }>();
+    expectTypeOf<MethodResult<'sandbox.destroy'>>().toEqualTypeOf<{
+      destroyed: true;
+      warnings?: string[];
+    }>();
     expectTypeOf<MethodResult<'sandbox.refresh'>>().toEqualTypeOf<{
       fingerprint: string;
       tables: MethodResult<'schema.introspect'>['tables'];

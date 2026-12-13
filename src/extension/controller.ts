@@ -504,6 +504,55 @@ export class SequelFlowController implements vscode.Disposable {
   }
 
   /**
+   * Load one bounded page of the review history for the webview. The agent
+   * validates the whole request again; the webview never supplies a path.
+   */
+  private async listHistory(
+    message: Extract<WebviewMessage, { type: 'historyList' }>,
+  ): Promise<void> {
+    try {
+      const page = await this.agent.request(
+        'history.list',
+        {
+          ...(message.limit !== undefined ? { limit: message.limit } : {}),
+          ...(message.cursor !== undefined ? { cursor: message.cursor } : {}),
+          ...(message.kinds !== undefined ? { kinds: message.kinds } : {}),
+          ...(message.from !== undefined ? { from: message.from } : {}),
+          ...(message.to !== undefined ? { to: message.to } : {}),
+          ...(message.contextId !== undefined ? { contextId: message.contextId } : {}),
+          ...(message.planId !== undefined ? { planId: message.planId } : {}),
+        },
+        30_000,
+      );
+      this.panel.post({
+        type: 'historyPage',
+        page,
+        ...(message.cursor !== undefined ? { cursor: message.cursor } : {}),
+      });
+    } catch (error) {
+      const code = error instanceof AgentClientError ? error.code : undefined;
+      const text =
+        error instanceof Error
+          ? error.message.slice(0, 2_000)
+          : 'The review history could not be loaded.';
+      this.panel.post({ type: 'historyError', code, message: text });
+    }
+  }
+
+  /**
+   * Read-only ledger lookup. It never changes the ledger, never retries an
+   * apply, and returns the agent's exact status (including `unknown`).
+   */
+  async checkPromotionStatus(planId: string): Promise<void> {
+    try {
+      const status = await this.agent.request('promotion.status', { planId }, 30_000);
+      this.panel.post({ type: 'promotionStatus', status });
+    } catch (error) {
+      this.postError(error);
+    }
+  }
+
+  /**
    * Export the review history (and the durable promotion ledger) as JSON. The
    * file is chosen by the user; SequelFlow never writes to a path implicitly.
    */
@@ -633,6 +682,15 @@ export class SequelFlowController implements vscode.Disposable {
           return;
         case 'applyPromotion':
           await this.applyPromotion(message.planId);
+          return;
+        case 'historyList':
+          await this.listHistory(message);
+          return;
+        case 'exportHistory':
+          await this.exportHistoryCommand();
+          return;
+        case 'promotionStatus':
+          await this.checkPromotionStatus(message.planId);
           return;
       }
     } catch (error) {
@@ -995,6 +1053,8 @@ export class SequelFlowController implements vscode.Disposable {
       void vscode.window.showInformationMessage(
         `SequelFlow promoted ${result.applied.total} reviewed change(s) to ${target.name}.`,
       );
+      // Show the ledger's authoritative status without any replay path.
+      void this.checkPromotionStatus(planId);
     } catch (error) {
       this.postError(error);
     } finally {

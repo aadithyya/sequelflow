@@ -38,6 +38,10 @@ import {
 } from './promotion/ledger';
 import {
   HistoryLog,
+  HistoryQueryError,
+  connectionClosedEvent,
+  connectionFailedEvent,
+  connectionOpenedEvent,
   defaultHistoryPath,
   historyRetentionDaysFromEnv,
   historyStoreImagesFromEnv,
@@ -47,7 +51,12 @@ import {
   planExpiredEvent,
   planRejectedEvent,
   sandboxCreatedEvent,
+  sandboxDestroyedEvent,
+  sandboxFailedEvent,
+  sandboxResetEvent,
   statementExecutedEvent,
+  statementFailedEvent,
+  statementRejectedEvent,
 } from './history';
 
 const AGENT_VERSION = '0.1.0';
@@ -189,18 +198,104 @@ export class AgentServer {
       }
       case 'connection.test': {
         const p = params as MethodParams<'connection.test'>;
-        return { result: await this.connections.test(p.config, p.password) };
+        const started = Date.now();
+        try {
+          return { result: await this.connections.test(p.config, p.password) };
+        } catch (error) {
+          // Only identifiers and a status code: driver messages can contain
+          // endpoint detail and are never journaled.
+          await this.history.record(
+            connectionFailedEvent({
+              purpose: 'test',
+              host: p.config.host,
+              port: p.config.port,
+              database: p.config.database,
+              stage: 'test',
+              code: errorCodeOf(error),
+              durationMs: Date.now() - started,
+            }),
+          );
+          throw error;
+        }
       }
       case 'connection.open': {
         const p = params as MethodParams<'connection.open'>;
-        return {
-          result: await this.connections.open(p.connectionId, p.purpose, p.config, p.password),
-        };
+        const started = Date.now();
+        try {
+          const result = await this.connections.open(
+            p.connectionId,
+            p.purpose,
+            p.config,
+            p.password,
+          );
+          const historyWarning = await this.history.record(
+            connectionOpenedEvent({
+              connectionId: p.connectionId,
+              purpose: p.purpose,
+              host: p.config.host,
+              port: p.config.port,
+              database: p.config.database,
+              serverVersion: result.serverVersion,
+              readOnly: result.readOnly,
+              tlsInUse: result.sslInUse,
+            }),
+          );
+          return {
+            result: historyWarning ? { ...result, warnings: [historyWarning] } : result,
+          };
+        } catch (error) {
+          await this.history.record(
+            connectionFailedEvent({
+              connectionId: p.connectionId,
+              purpose: p.purpose,
+              host: p.config.host,
+              port: p.config.port,
+              database: p.config.database,
+              stage: 'open',
+              code: errorCodeOf(error),
+              durationMs: Date.now() - started,
+            }),
+          );
+          throw error;
+        }
       }
       case 'connection.close': {
         const p = params as MethodParams<'connection.close'>;
-        await this.connections.close(p.connectionId);
-        return { result: { closed: true } };
+        const connection = this.connections.find(p.connectionId);
+        if (!connection) {
+          await this.connections.close(p.connectionId);
+          return { result: { closed: true } };
+        }
+        const started = Date.now();
+        try {
+          await this.connections.close(p.connectionId);
+        } catch (error) {
+          await this.history.record(
+            connectionFailedEvent({
+              connectionId: p.connectionId,
+              purpose: connection.purpose,
+              host: connection.config.host,
+              port: connection.config.port,
+              database: connection.config.database,
+              stage: 'close',
+              code: errorCodeOf(error),
+              durationMs: Date.now() - started,
+            }),
+          );
+          throw error;
+        }
+        const historyWarning = await this.history.record(
+          connectionClosedEvent({
+            connectionId: connection.id,
+            purpose: connection.purpose,
+            host: connection.config.host,
+            database: connection.config.database,
+            durationMs: Math.max(0, started - Date.parse(connection.openedAt)),
+          }),
+        );
+        return {
+          result: historyWarning ? { closed: true, warnings: [historyWarning] } : { closed: true },
+        };
       }
       case 'schema.introspect': {
         const p = params as MethodParams<'schema.introspect'>;
@@ -227,8 +322,12 @@ export class AgentServer {
       }
       case 'sandbox.destroy': {
         const p = params as MethodParams<'sandbox.destroy'>;
-        await this.destroySandbox(p.sandboxId);
-        return { result: { destroyed: true } };
+        const historyWarning = await this.destroySandbox(p.sandboxId);
+        return {
+          result: historyWarning
+            ? { destroyed: true, warnings: [historyWarning] }
+            : { destroyed: true },
+        };
       }
       case 'promotion.plan': {
         const p = params as MethodParams<'promotion.plan'>;
@@ -245,6 +344,10 @@ export class AgentServer {
       case 'history.export': {
         const p = params as MethodParams<'history.export'>;
         return { result: await this.exportHistory(p) };
+      }
+      case 'history.list': {
+        const p = params as MethodParams<'history.list'>;
+        return { result: await this.listHistory(p) };
       }
       case 'cancel': {
         const p = params as MethodParams<'cancel'>;
@@ -265,6 +368,8 @@ export class AgentServer {
       throw new AgentError('SANDBOX_EXISTS', 'That sandbox already exists.');
     }
     const source = this.connections.requirePurpose(p.sourceConnectionId, 'source');
+    const provider = this.sandboxProvider();
+    const started = Date.now();
     let artifact: SnapshotArtifact;
     try {
       artifact = await buildSnapshot(
@@ -282,9 +387,19 @@ export class AgentServer {
         },
       );
     } catch (error) {
+      await this.history.record(
+        sandboxFailedEvent({
+          sandboxId: p.sandboxId,
+          provider: provider.describe().kind,
+          ...(provider.describe().engine ? { engine: provider.describe().engine } : {}),
+          stage: 'snapshot',
+          dataMode: p.options.dataMode,
+          code: 'SNAPSHOT_FAILED',
+          durationMs: Date.now() - started,
+        }),
+      );
       throw new AgentError('SNAPSHOT_FAILED', errorMessage(error));
     }
-    const provider = this.sandboxProvider();
     let session: SandboxSession | undefined;
     try {
       session = await provider.provision(artifact, p.limits);
@@ -334,8 +449,26 @@ export class AgentServer {
         includedDataTables: artifact.includedDataTables,
       };
     } catch (error) {
-      await session?.close();
-      throw mapError(error);
+      // Cleanup failure must not hide the provisioning failure that caused it,
+      // nor prevent the failure event from being journaled.
+      try {
+        await session?.close();
+      } catch {
+        // The original error is the one the caller needs.
+      }
+      const mapped = mapError(error);
+      await this.history.record(
+        sandboxFailedEvent({
+          sandboxId: p.sandboxId,
+          provider: provider.describe().kind,
+          ...(provider.describe().engine ? { engine: provider.describe().engine } : {}),
+          stage: 'provision',
+          dataMode: p.options.dataMode,
+          code: mapped.code,
+          durationMs: Date.now() - started,
+        }),
+      );
+      throw mapped;
     }
   }
 
@@ -344,10 +477,52 @@ export class AgentServer {
     requestId: string,
   ): Promise<SandboxExecutionResult> {
     const sandbox = this.requireSandbox(p.sandboxId);
+    const started = Date.now();
+    // Rejected and failed statements are journaled without SQL text: only a
+    // fingerprint, its length, the stage and bounded reason codes.
+    const base = {
+      sandboxId: p.sandboxId,
+      contextId: p.contextId,
+      sql: p.sql,
+    };
     this.activeRequests.set(requestId, p.sandboxId);
     try {
-      const analysis = await analyzeSql(this.parser, p.sql);
+      let analysis: Awaited<ReturnType<typeof analyzeSql>>;
+      try {
+        analysis = await analyzeSql(this.parser, p.sql);
+      } catch (error) {
+        await this.history.record(
+          statementRejectedEvent({
+            ...base,
+            stage: 'parse',
+            code: errorCodeOf(error),
+            durationMs: Date.now() - started,
+          }),
+        );
+        throw error;
+      }
+      const only = analysis.statements.length === 1 ? analysis.statements[0] : undefined;
+      const classified = only
+        ? {
+            statementType: only.nodeType,
+            risk: only.policy.risk,
+            category: only.policy.category,
+          }
+        : {};
       if (!analysis.execution.eligible) {
+        const parseFailure = analysis.issue !== undefined;
+        await this.history.record(
+          statementRejectedEvent({
+            ...base,
+            ...classified,
+            stage: parseFailure ? 'parse' : 'policy',
+            code: parseFailure ? 'PARSE_FAILED' : 'POLICY_BLOCKED',
+            codes: analysis.statements.flatMap((statement) =>
+              statement.policy.sandboxBlockers.map((blocker) => blocker.code),
+            ),
+            durationMs: Date.now() - started,
+          }),
+        );
         throw new AgentError(
           'POLICY_BLOCKED',
           analysis.execution.reason || 'The SQL policy blocks this statement.',
@@ -355,6 +530,15 @@ export class AgentServer {
         );
       }
       if (analysis.statements.length !== 1) {
+        await this.history.record(
+          statementRejectedEvent({
+            ...base,
+            ...classified,
+            stage: 'policy',
+            code: 'MULTIPLE_STATEMENTS',
+            durationMs: Date.now() - started,
+          }),
+        );
         throw new AgentError(
           'MULTIPLE_STATEMENTS',
           'Run exactly one statement at a time in the sandbox so each change set can be reviewed.',
@@ -362,11 +546,28 @@ export class AgentServer {
       }
       const statement = analysis.statements[0];
       if (!statement) {
+        await this.history.record(
+          statementRejectedEvent({
+            ...base,
+            stage: 'policy',
+            code: 'NO_STATEMENT',
+            durationMs: Date.now() - started,
+          }),
+        );
         throw new AgentError('NO_STATEMENT', 'There is no statement to execute.');
       }
       const policy = statement.policy;
       const readOnly = policy.category === 'read';
       if (!readOnly && p.explicitRun !== true) {
+        await this.history.record(
+          statementRejectedEvent({
+            ...base,
+            ...classified,
+            stage: 'policy',
+            code: 'EXPLICIT_RUN_REQUIRED',
+            durationMs: Date.now() - started,
+          }),
+        );
         throw new AgentError(
           'EXPLICIT_RUN_REQUIRED',
           'Writes require an explicit Run in Sandbox confirmation.',
@@ -377,15 +578,32 @@ export class AgentServer {
         (policy.category === 'destructive' &&
           !['InsertStmt', 'UpdateStmt', 'DeleteStmt'].includes(statement.nodeType));
 
-      const result = await sandbox.session.execute({
-        contextId: p.contextId,
-        sql: p.sql,
-        params: p.params ?? [],
-        statementType: statement.nodeType,
-        readOnly,
-        schemaMutation,
-        limits: p.limits,
-      });
+      let result: SandboxExecutionResult;
+      const executeStarted = Date.now();
+      try {
+        result = await sandbox.session.execute({
+          contextId: p.contextId,
+          sql: p.sql,
+          params: p.params ?? [],
+          statementType: statement.nodeType,
+          readOnly,
+          schemaMutation,
+          limits: p.limits,
+        });
+      } catch (error) {
+        await this.history.record(
+          statementFailedEvent({
+            ...base,
+            statementType: statement.nodeType,
+            risk: policy.risk,
+            category: policy.category,
+            stage: statementFailureStage(error),
+            code: errorCodeOf(error),
+            durationMs: Date.now() - executeStarted,
+          }),
+        );
+        throw error;
+      }
 
       let retained = true;
       if (result.changes.length > 0) {
@@ -466,7 +684,25 @@ export class AgentServer {
 
   private async resetSandbox(sandboxId: string): Promise<unknown> {
     const existing = this.requireSandbox(sandboxId);
-    await existing.session.close();
+    const started = Date.now();
+    try {
+      await existing.session.close();
+    } catch (error) {
+      const mapped = mapError(error);
+      await this.history.record(
+        sandboxResetEvent({
+          sandboxId,
+          provider: existing.provider.describe().kind,
+          ...(existing.provider.describe().engine
+            ? { engine: existing.provider.describe().engine }
+            : {}),
+          outcome: 'failed',
+          code: mapped.code,
+          durationMs: Date.now() - started,
+        }),
+      );
+      throw mapped;
+    }
     this.sandboxes.delete(sandboxId);
     for (const [planId, plan] of this.plans) {
       if (plan.sandboxId === sandboxId) this.plans.delete(planId);
@@ -483,28 +719,81 @@ export class AgentServer {
         executions: new Map(),
         storedChanges: 0,
       });
+      const historyWarning = await this.history.record(
+        sandboxResetEvent({
+          sandboxId,
+          provider: session.descriptor.kind,
+          ...(session.descriptor.engine ? { engine: session.descriptor.engine } : {}),
+          outcome: 'ok',
+          fingerprint: session.fingerprint,
+          durationMs: Date.now() - started,
+        }),
+      );
       return {
         sandboxId,
         fingerprint: session.fingerprint,
         schemaMatchesSource: session.schemaMatchesSource,
-        warnings: session.warnings,
+        warnings: historyWarning ? [...session.warnings, historyWarning] : session.warnings,
         tables: session.tables,
         provider: session.descriptor,
       };
     } catch (error) {
-      await session?.close();
-      throw mapError(error);
+      // Same rule as create: a cleanup failure cannot replace the reset failure.
+      try {
+        await session?.close();
+      } catch {
+        // The original error is the one the caller needs.
+      }
+      const mapped = mapError(error);
+      await this.history.record(
+        sandboxResetEvent({
+          sandboxId,
+          provider: existing.provider.describe().kind,
+          ...(existing.provider.describe().engine
+            ? { engine: existing.provider.describe().engine }
+            : {}),
+          outcome: 'failed',
+          code: mapped.code,
+          durationMs: Date.now() - started,
+        }),
+      );
+      throw mapped;
     }
   }
 
-  private async destroySandbox(sandboxId: string): Promise<void> {
+  private async destroySandbox(sandboxId: string): Promise<string | undefined> {
     const sandbox = this.sandboxes.get(sandboxId);
-    if (!sandbox) return;
+    if (!sandbox) return undefined;
+    const started = Date.now();
+    const descriptor = sandbox.provider.describe();
     this.sandboxes.delete(sandboxId);
     for (const [planId, plan] of this.plans) {
       if (plan.sandboxId === sandboxId) this.plans.delete(planId);
     }
-    await sandbox.session.close();
+    try {
+      await sandbox.session.close();
+    } catch (error) {
+      await this.history.record(
+        sandboxDestroyedEvent({
+          sandboxId,
+          provider: descriptor.kind,
+          ...(descriptor.engine ? { engine: descriptor.engine } : {}),
+          outcome: 'failed',
+          code: errorCodeOf(error),
+          durationMs: Date.now() - started,
+        }),
+      );
+      throw mapError(error);
+    }
+    return this.history.record(
+      sandboxDestroyedEvent({
+        sandboxId,
+        provider: descriptor.kind,
+        ...(descriptor.engine ? { engine: descriptor.engine } : {}),
+        outcome: 'ok',
+        durationMs: Date.now() - started,
+      }),
+    );
   }
 
   private async planPromotion(p: MethodParams<'promotion.plan'>): Promise<PromotionPlan> {
@@ -816,6 +1105,18 @@ export class AgentServer {
     );
   }
 
+  private async listHistory(p: MethodParams<'history.list'>): Promise<unknown> {
+    return this.history.list({
+      ...(p.limit !== undefined ? { limit: p.limit } : {}),
+      ...(p.cursor !== undefined ? { cursor: p.cursor } : {}),
+      ...(p.kinds !== undefined ? { kinds: p.kinds } : {}),
+      ...(p.from !== undefined ? { from: p.from } : {}),
+      ...(p.to !== undefined ? { to: p.to } : {}),
+      ...(p.contextId !== undefined ? { contextId: p.contextId } : {}),
+      ...(p.planId !== undefined ? { planId: p.planId } : {}),
+    });
+  }
+
   private async exportHistory(p: MethodParams<'history.export'>): Promise<unknown> {
     const exported = await this.history.export({ limit: p.limit });
     let promotions: PromotionLedgerEntry[] = [];
@@ -940,11 +1241,38 @@ function errorCodeOf(error: unknown): string {
   if (
     error instanceof AgentError ||
     error instanceof PromotionError ||
-    error instanceof PromotionLedgerError
+    error instanceof PromotionLedgerError ||
+    error instanceof SandboxWorkerError ||
+    error instanceof SandboxProviderError
   ) {
     return error.code;
   }
   return 'AGENT_FAILURE';
+}
+
+/**
+ * The largest honest bucket for a statement that did not return a result. A
+ * worker cancellation is not a timeout, and a driver error is not a sandbox
+ * failure; the journal keeps them apart so a reader can tell a policy refusal
+ * from an infrastructure problem.
+ */
+function statementFailureStage(error: unknown): 'sandbox' | 'limit' | 'cancelled' | 'database' {
+  if (error instanceof SandboxWorkerError) {
+    switch (error.code) {
+      case 'WORKER_CANCELLED':
+        return 'cancelled';
+      case 'WORKER_TIMEOUT':
+        return 'limit';
+      case 'WORKER_CRASHED':
+        return 'sandbox';
+      case 'WORKER_FAILED':
+        // The worker reports statement/database execution failures with this
+        // code; the statement was already classified and sent to the sandbox.
+        return 'database';
+    }
+  }
+  if (error instanceof SandboxProviderError) return 'sandbox';
+  return 'database';
 }
 
 function statusMessage(
@@ -995,6 +1323,9 @@ function mapError(error: unknown): AgentError {
     return new AgentError(error.code, error.message);
   }
   if (error instanceof SandboxProviderError) {
+    return new AgentError(error.code, error.message);
+  }
+  if (error instanceof HistoryQueryError) {
     return new AgentError(error.code, error.message);
   }
   if (error instanceof z.ZodError) {

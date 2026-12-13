@@ -82,6 +82,7 @@ Methods (protocol v1):
 | `promotion.plan`                                        | Build and store a plan from selected executions               |
 | `promotion.apply`                                       | Apply a stored plan by ID                                     |
 | `promotion.status`                                      | Resolve a recorded attempt, optionally via the target xid     |
+| `history.list`                                          | Bounded, newest-first page of the review history              |
 | `history.export`                                        | Return the review history and the promotion ledger as JSON    |
 | `cancel`                                                | Cancel the in-flight sandbox execution                        |
 | `shutdown`                                              | Dispose sessions and sandboxes                                |
@@ -172,13 +173,25 @@ promotion ledger. The ledger answers a correctness question and is never pruned;
 audit question and follows a retention policy, so pruning one cannot destroy the evidence of an
 unresolved commit in the other. Every append is fsynced, one event per line, capped at 128 KiB per line
 and 64 MiB per file (the size cap trims the oldest events; the ledger refuses instead). `AgentServer`
-records `sandbox.created`, `statement.executed`, `plan.created`, `plan.blocked`, `plan.applied`,
-`plan.rejected` and `plan.expired`. A write failure is counted and returned as a warning so the audited
-operation never fails because the audit log did; a damaged journal is renamed to
-`.corrupt-<timestamp>` and a fresh one starts. Row images are recorded only when
-`sequelflow.history.storeImages` is enabled and they fit a 64 KiB per-statement budget; statement text
-is recorded by default. `history.export` returns the events plus the ledger entries, bounded by count and
-bytes, and the `SequelFlow: Export Review History` command writes it through a save dialog.
+records sandbox creation/reset/destroy/failure, connection open/failure/close, executed statements, and
+every plan lifecycle, plus `statement.rejected`/`statement.failed` with a SQL fingerprint, length,
+stage, and bounded codes — never the SQL text. Events written by Milestone 16 carry `v: 2`; a line
+without `v` is a Milestone 15 v1 event and is read unchanged, never rewritten. A write failure is
+counted and returned as a warning so the audited operation never fails because the audit log did; a
+damaged journal is renamed to `.corrupt-<timestamp>` and a fresh one starts. Row images are recorded
+only when `sequelflow.history.storeImages` is enabled and they fit a 64 KiB per-statement budget;
+statement text is recorded by default.
+
+`history.list` returns a bounded, newest-first page (50 by default, 100 maximum) ordered by `(at, id)`.
+Its cursor is an opaque base64url anchor; the next page continues strictly older than the anchor, so an
+append between pages cannot duplicate or skip an event. If retention removed the anchor and the page is
+empty, the result sets `staleCursor` so the UI can restart from the newest events. Optional kind, UTC
+day, context, and plan filters are applied in the same scan of the already-parsed journal. The webview
+History card renders events with `textContent` only, pages with the cursor, and asks the extension host
+to export through the save dialog; it cannot supply a path. A Promotion Status card calls the existing
+`promotion.status` read-only and never retries or replays a promotion. `history.export` returns the events
+plus the ledger entries, bounded by count and bytes, and `SequelFlow: Export Review History` writes it
+through the host's save dialog.
 
 ## Key design decisions
 

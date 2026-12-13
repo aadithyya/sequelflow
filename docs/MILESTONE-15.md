@@ -192,7 +192,8 @@ final gate.
   agents will not interleave lines, but concurrent tail repair or a concurrent retention rewrite is not
   locked. Do not open the same window's storage from two agents while both are active.
 - The history is not shown in the webview. It is available on the agent protocol and through the export
-  command; a history panel is future work.
+  command; a history panel is future work. (Superseded by Milestone 16, which added the History view,
+  filters, paging, detail, and the read-only Promotion Status card.)
 - Statements that do not execute (policy-refused or failed) are not journaled (see "What is and is not
   recorded").
 - The export is capped at 50,000 events / 8 MiB and flags `truncated`; there is no chunked export yet.
@@ -209,20 +210,20 @@ place. No earlier milestone report is being rewritten beyond that factual senten
 
 ## Scorecard
 
-| Claim                                                          | Result                              |
-| -------------------------------------------------------------- | ----------------------------------- |
-| Sandbox creation is journaled with engine and partial flags    | **PASS** (`test/agent-e2e.test.ts`) |
-| Each executed statement is journaled with text, risk, counts   | **PASS**                            |
-| Plans are journaled as created or blocked, with reasons        | **PASS**                            |
-| Apply success, refusal and expiry are journaled                | **PASS**                            |
-| Promotion ledger records appear in the export                  | **PASS**                            |
-| No row values by default                                       | **PASS** (unit, e2e, packaged VSIX) |
-| Opt-in images are stored, oversized images omitted with reason | **PASS** (`test/history.test.ts`)   |
-| 90-day retention default, `0` disables, pruning is durable     | **PASS**                            |
-| Corrupt history never blocks a review and is preserved         | **PASS**                            |
-| Damaged history is loaded once under concurrent access         | **PASS**                            |
-| History failure never fails sandbox/execute/plan/apply         | **PASS**                            |
-| Packaged agent exports the history                             | **PASS** (`npm run verify:vsix`)    |
-| Export command, save dialog and settings notice in a real host | **NOT TESTED** (no `code` binary)   |
-| History panel in the webview                                   | **NOT IMPLEMENTED**                 |
-| Mutation checks                                                | **PASS** (recorded above)           |
+| Claim                                                          | Result                                   |
+| -------------------------------------------------------------- | ---------------------------------------- |
+| Sandbox creation is journaled with engine and partial flags    | **PASS** (`test/agent-e2e.test.ts`)      |
+| Each executed statement is journaled with text, risk, counts   | **PASS**                                 |
+| Plans are journaled as created or blocked, with reasons        | **PASS**                                 |
+| Apply success, refusal and expiry are journaled                | **PASS**                                 |
+| Promotion ledger records appear in the export                  | **PASS**                                 |
+| No row values by default                                       | **PASS** (unit, e2e, packaged VSIX)      |
+| Opt-in images are stored, oversized images omitted with reason | **PASS** (`test/history.test.ts`)        |
+| 90-day retention default, `0` disables, pruning is durable     | **PASS**                                 |
+| Corrupt history never blocks a review and is preserved         | **PASS**                                 |
+| Damaged history is loaded once under concurrent access         | **PASS**                                 |
+| History failure never fails sandbox/execute/plan/apply         | **PASS**                                 |
+| Packaged agent exports the history                             | **PASS** (`npm run verify:vsix`)         |
+| Export command, save dialog and settings notice in a real host | **NOT TESTED** (no `code` binary)        |
+| History panel in the webview                                   | **NOT IMPLEMENTED** at M15; added in M16 |
+| Mutation checks                                                | **PASS** (recorded above)                |

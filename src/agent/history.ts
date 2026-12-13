@@ -1,6 +1,6 @@
 import { mkdir, open, readFile, rename, stat, truncate } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import { newId, type JsonSafe } from '../core/util/json';
+import { newId, sha256, type JsonSafe } from '../core/util/json';
 
 /**
  * The review history is an append-only audit journal of what SequelFlow
@@ -20,20 +20,42 @@ import { newId, type JsonSafe } from '../core/util/json';
  */
 export type HistoryEventKind =
   | 'sandbox.created'
+  | 'sandbox.reset'
+  | 'sandbox.destroyed'
+  | 'sandbox.failed'
+  | 'connection.opened'
+  | 'connection.failed'
+  | 'connection.closed'
   | 'statement.executed'
+  | 'statement.rejected'
+  | 'statement.failed'
   | 'plan.created'
   | 'plan.blocked'
   | 'plan.applied'
   | 'plan.rejected'
   | 'plan.expired';
 
+/**
+ * Schema version of an event envelope.
+ *
+ * Version 1 is the Milestone 15 envelope (no `v` field). Version 2 adds the
+ * field and the lifecycle event kinds. Legacy lines are read as version 1 and
+ * are never reinterpreted; re-serializing them records the version they were
+ * understood as.
+ */
+export const HISTORY_SCHEMA_VERSION = 2;
+
 export interface HistoryEvent {
   readonly id: string;
   readonly kind: HistoryEventKind;
   readonly at: string;
+  /** Envelope schema version. Missing means version 1 (Milestone 15). */
+  readonly v?: number;
   readonly sandboxId?: string;
   readonly planId?: string;
   readonly executionId?: string;
+  /** Sandbox execution context the event belongs to, when there is one. */
+  readonly contextId?: string;
   readonly targetIdentity?: string;
   /** Kind-specific fields. Identifiers, hashes and counts only by default. */
   readonly data: Record<string, JsonSafe>;
@@ -41,7 +63,15 @@ export interface HistoryEvent {
 
 export const HISTORY_EVENT_KINDS: readonly HistoryEventKind[] = [
   'sandbox.created',
+  'sandbox.reset',
+  'sandbox.destroyed',
+  'sandbox.failed',
+  'connection.opened',
+  'connection.failed',
+  'connection.closed',
   'statement.executed',
+  'statement.rejected',
+  'statement.failed',
   'plan.created',
   'plan.blocked',
   'plan.applied',
@@ -52,10 +82,16 @@ export const HISTORY_EVENT_KINDS: readonly HistoryEventKind[] = [
 const MAX_SQL_CHARS = 16 * 1024;
 const MAX_BLOCKERS = 20;
 const MAX_BLOCKER_CHARS = 500;
+const MAX_CODES = 20;
+const MAX_CODE_CHARS = 100;
+const MAX_LABEL_CHARS = 200;
 const DEFAULT_MAX_BYTES = 64 * 1024 * 1024;
 const MAX_LINE_BYTES = 128 * 1024;
 const IMAGE_BUDGET_BYTES = 64 * 1024;
 const DEFAULT_EXPORT_BYTES = 8 * 1024 * 1024;
+const DEFAULT_PAGE_SIZE = 50;
+const MAX_PAGE_SIZE = 100;
+const MAX_CURSOR_CHARS = 512;
 
 export interface HistoryDiagnostics {
   /** Events that could not be persisted (disk error, oversized line). */
@@ -86,6 +122,50 @@ export interface HistoryLogOptions {
   readonly now?: () => Date;
 }
 
+/** A history read that the caller can fix by correcting its request. */
+export class HistoryQueryError extends Error {
+  constructor(
+    readonly code: 'HISTORY_CURSOR_INVALID' | 'HISTORY_FILTER_INVALID',
+    message: string,
+  ) {
+    super(message);
+    this.name = 'HistoryQueryError';
+  }
+}
+
+export interface HistoryPageQuery {
+  readonly limit?: number;
+  /** Opaque cursor returned by a previous page. */
+  readonly cursor?: string;
+  readonly kinds?: readonly HistoryEventKind[];
+  /** Inclusive lower bound, `YYYY-MM-DD` (UTC calendar day). */
+  readonly from?: string;
+  /** Inclusive upper bound, `YYYY-MM-DD` (UTC calendar day). */
+  readonly to?: string;
+  /** Matches the event's sandbox or sandbox execution context identifier. */
+  readonly contextId?: string;
+  readonly planId?: string;
+}
+
+export interface HistoryPage {
+  readonly events: HistoryEvent[];
+  readonly hasMore: boolean;
+  readonly nextCursor?: string;
+  /**
+   * True when the cursor's anchor event is no longer in the journal (it was
+   * pruned or the journal was archived), so the caller must restart from the
+   * newest events instead of trusting an empty continuation.
+   */
+  readonly staleCursor: boolean;
+  readonly totalEvents: number;
+  readonly scanned: number;
+  readonly retentionDays: number;
+  readonly storeImages: boolean;
+  readonly oldestEventAt?: string;
+  readonly newestEventAt?: string;
+  readonly diagnostics: HistoryDiagnostics;
+}
+
 export class HistoryLog {
   private readonly path: string;
   private readonly retentionDays: number;
@@ -93,6 +173,12 @@ export class HistoryLog {
   private readonly maxBytes: number;
   private readonly now: () => Date;
   private events: HistoryEvent[] = [];
+  /**
+   * Lazily sorted ascending by `(at, id)`. The append order is not a total
+   * order because a clock can repeat and ids are random, so pagination must
+   * sort explicitly. Invalidated by every mutation.
+   */
+  private ordered: HistoryEvent[] | undefined;
   private bytes = 0;
   private loaded = false;
   private loading: Promise<void> | undefined;
@@ -124,9 +210,10 @@ export class HistoryLog {
    * it as a warning.
    */
   async record(event: HistoryEvent): Promise<string | undefined> {
+    const stamped: HistoryEvent = { ...event, v: HISTORY_SCHEMA_VERSION };
     let line: string;
     try {
-      line = `${JSON.stringify(event)}\n`;
+      line = `${JSON.stringify(stamped)}\n`;
     } catch {
       this.droppedEvents += 1;
       this.lastError = 'event-not-serializable';
@@ -156,6 +243,7 @@ export class HistoryLog {
         const removed = this.events.length - keep.length;
         await this.rewrite(keep, keptBytes);
         this.events = [...this.events].slice(removed);
+        this.ordered = undefined;
         this.prunedEvents += removed;
       }
       const handle = await open(this.path, 'a', 0o600);
@@ -166,7 +254,8 @@ export class HistoryLog {
         await handle.close();
       }
       this.bytes += bytes;
-      this.events.push(event);
+      this.events.push(stamped);
+      this.ordered = undefined;
     });
 
     try {
@@ -219,6 +308,106 @@ export class HistoryLog {
       corruptArchives: this.corruptArchives,
       prunedEvents: this.prunedEvents,
       ...(this.lastError ? { lastError: this.lastError } : {}),
+    };
+  }
+
+  /**
+   * One bounded page of the journal, newest first.
+   *
+   * Ordering is `(at, id)` descending. The cursor carries the last event of the
+   * previous page, so a page continues strictly *older* than that point:
+   * concurrent appends are always newer and can never appear again, and no
+   * event can be skipped. This stays correct when retention trims the front of
+   * the journal, because trimming only removes events that are older than the
+   * anchor.
+   *
+   * Filtering is one in-memory scan of the already-parsed journal. The file is
+   * parsed once at load and is bounded by the 64 MiB cap, so a page never
+   * re-reads or re-parses the file.
+   */
+  async list(query: HistoryPageQuery = {}): Promise<HistoryPage> {
+    const limit = Math.max(
+      1,
+      Math.min(Math.floor(query.limit ?? DEFAULT_PAGE_SIZE), MAX_PAGE_SIZE),
+    );
+    if (query.from && query.to && query.from > query.to) {
+      throw new HistoryQueryError(
+        'HISTORY_FILTER_INVALID',
+        'The start of the date range is after its end.',
+      );
+    }
+    const anchor = query.cursor === undefined ? undefined : decodeCursor(query.cursor);
+    await this.queue;
+    try {
+      await this.ensureLoaded();
+    } catch {
+      // An unreadable journal must not crash the webview: report the problem and
+      // let the audit write path keep counting failures. There is nothing to show.
+      this.lastError = 'read-failed';
+      return {
+        events: [],
+        hasMore: false,
+        staleCursor: false,
+        totalEvents: 0,
+        scanned: 0,
+        retentionDays: this.retentionDays,
+        storeImages: this.storeImages,
+        diagnostics: this.diagnostics(),
+      };
+    }
+
+    const kinds = query.kinds && query.kinds.length > 0 ? new Set(query.kinds) : undefined;
+    const from = query.from;
+    const to = query.to;
+    const contextId = query.contextId;
+    const planId = query.planId;
+
+    const events: HistoryEvent[] = [];
+    let hasMore = false;
+    let scanned = 0;
+    const ordered = this.sorted();
+    for (let index = ordered.length - 1; index >= 0; index -= 1) {
+      const event = ordered[index];
+      if (!event) continue;
+      scanned += 1;
+      if (kinds && !kinds.has(event.kind)) continue;
+      // Event timestamps are ISO-8601 UTC, so a calendar-day comparison is a
+      // string comparison. A line with a malformed timestamp stays visible
+      // only when no date filter is applied.
+      if (from || to) {
+        const day = event.at.slice(0, 10);
+        if (from && day < from) continue;
+        if (to && day > to) continue;
+      }
+      if (contextId && event.sandboxId !== contextId && event.contextId !== contextId) continue;
+      if (planId && event.planId !== planId) continue;
+      if (anchor && !isOlderThan(event, anchor)) continue;
+      if (events.length >= limit) {
+        hasMore = true;
+        break;
+      }
+      events.push(event);
+    }
+
+    const last = events[events.length - 1];
+    const staleCursor =
+      anchor !== undefined &&
+      events.length === 0 &&
+      !this.events.some((event) => event.id === anchor.id);
+    const oldest = ordered[0];
+    const newest = ordered[ordered.length - 1];
+    return {
+      events,
+      hasMore,
+      ...(hasMore && last ? { nextCursor: encodeCursor(last) } : {}),
+      staleCursor,
+      totalEvents: this.events.length,
+      scanned,
+      retentionDays: this.retentionDays,
+      storeImages: this.storeImages,
+      ...(oldest ? { oldestEventAt: oldest.at } : {}),
+      ...(newest ? { newestEventAt: newest.at } : {}),
+      diagnostics: this.diagnostics(),
     };
   }
 
@@ -312,6 +501,7 @@ export class HistoryLog {
       this.bytes = Buffer.byteLength(text, 'utf8');
     }
     this.events = kept;
+    this.ordered = undefined;
     this.loaded = true;
   }
 
@@ -339,9 +529,22 @@ export class HistoryLog {
       throw new Error('The review history could not be archived.');
     }
     this.events = [];
+    this.ordered = undefined;
     this.bytes = 0;
     this.corruptArchives += 1;
   }
+
+  private sorted(): HistoryEvent[] {
+    this.ordered ??= [...this.events].sort(compareOrder);
+    return this.ordered;
+  }
+}
+
+/** Ascending `(at, id)` order; deterministic when timestamps collide. */
+function compareOrder(a: HistoryEvent, b: HistoryEvent): number {
+  if (a.at !== b.at) return a.at < b.at ? -1 : 1;
+  if (a.id === b.id) return 0;
+  return a.id < b.id ? -1 : 1;
 }
 
 export interface SandboxCreatedInput {
@@ -569,6 +772,229 @@ export function planExpiredEvent(
   };
 }
 
+export interface ConnectionOpenedInput {
+  readonly connectionId: string;
+  readonly purpose: string;
+  readonly host: string;
+  readonly port: number;
+  readonly database: string;
+  readonly serverVersion?: string | null;
+  readonly readOnly: boolean;
+  readonly tlsInUse?: boolean;
+}
+
+/**
+ * A connection lifecycle event. Only endpoint metadata that the UI already
+ * shows is recorded; passwords, connection URIs, TLS material and raw driver
+ * errors never reach the journal.
+ */
+export function connectionOpenedEvent(input: ConnectionOpenedInput, at = new Date()): HistoryEvent {
+  return {
+    id: newId('hist'),
+    kind: 'connection.opened',
+    at: at.toISOString(),
+    data: {
+      connectionId: input.connectionId.slice(0, MAX_LABEL_CHARS),
+      purpose: input.purpose,
+      host: input.host.slice(0, MAX_LABEL_CHARS),
+      port: input.port,
+      database: input.database.slice(0, MAX_LABEL_CHARS),
+      serverVersion: input.serverVersion ? input.serverVersion.slice(0, MAX_LABEL_CHARS) : null,
+      readOnly: input.readOnly,
+      tlsInUse: input.tlsInUse ?? false,
+    },
+  };
+}
+
+export interface ConnectionFailedInput {
+  /** Omitted for a pre-flight test, which has no open session. */
+  readonly connectionId?: string;
+  readonly purpose: string;
+  readonly host: string;
+  readonly port: number;
+  readonly database: string;
+  /** Which operation failed. `test` is a pre-flight check, not an open. */
+  readonly stage: 'open' | 'test' | 'close';
+  readonly code: string;
+  readonly durationMs: number;
+}
+
+export function connectionFailedEvent(input: ConnectionFailedInput, at = new Date()): HistoryEvent {
+  return {
+    id: newId('hist'),
+    kind: 'connection.failed',
+    at: at.toISOString(),
+    data: {
+      ...(input.connectionId ? { connectionId: input.connectionId.slice(0, MAX_LABEL_CHARS) } : {}),
+      purpose: input.purpose,
+      host: input.host.slice(0, MAX_LABEL_CHARS),
+      port: input.port,
+      database: input.database.slice(0, MAX_LABEL_CHARS),
+      stage: input.stage,
+      code: input.code.slice(0, MAX_CODE_CHARS),
+      durationMs: input.durationMs,
+    },
+  };
+}
+
+export interface ConnectionClosedInput {
+  readonly connectionId: string;
+  readonly purpose: string;
+  readonly host: string;
+  readonly database: string;
+  readonly durationMs: number;
+}
+
+export function connectionClosedEvent(input: ConnectionClosedInput, at = new Date()): HistoryEvent {
+  return {
+    id: newId('hist'),
+    kind: 'connection.closed',
+    at: at.toISOString(),
+    data: {
+      connectionId: input.connectionId.slice(0, MAX_LABEL_CHARS),
+      purpose: input.purpose,
+      host: input.host.slice(0, MAX_LABEL_CHARS),
+      database: input.database.slice(0, MAX_LABEL_CHARS),
+      durationMs: input.durationMs,
+    },
+  };
+}
+
+export interface SandboxLifecycleInput {
+  readonly sandboxId: string;
+  readonly provider: string;
+  readonly engine?: string;
+  readonly outcome: 'ok' | 'failed';
+  readonly code?: string;
+  readonly fingerprint?: string;
+  readonly durationMs?: number;
+}
+
+export function sandboxResetEvent(input: SandboxLifecycleInput, at = new Date()): HistoryEvent {
+  return {
+    id: newId('hist'),
+    kind: 'sandbox.reset',
+    at: at.toISOString(),
+    sandboxId: input.sandboxId,
+    data: {
+      provider: input.provider,
+      engine: input.engine ?? input.provider,
+      outcome: input.outcome,
+      ...(input.code ? { code: input.code.slice(0, MAX_CODE_CHARS) } : {}),
+      ...(input.fingerprint ? { fingerprint: input.fingerprint } : {}),
+      ...(input.durationMs !== undefined ? { durationMs: input.durationMs } : {}),
+    },
+  };
+}
+
+export function sandboxDestroyedEvent(input: SandboxLifecycleInput, at = new Date()): HistoryEvent {
+  return {
+    id: newId('hist'),
+    kind: 'sandbox.destroyed',
+    at: at.toISOString(),
+    sandboxId: input.sandboxId,
+    data: {
+      provider: input.provider,
+      engine: input.engine ?? input.provider,
+      outcome: input.outcome,
+      ...(input.code ? { code: input.code.slice(0, MAX_CODE_CHARS) } : {}),
+      ...(input.durationMs !== undefined ? { durationMs: input.durationMs } : {}),
+    },
+  };
+}
+
+export interface SandboxFailedInput {
+  readonly sandboxId: string;
+  readonly provider: string;
+  readonly engine?: string;
+  readonly stage: 'snapshot' | 'provision';
+  readonly dataMode: string;
+  readonly code: string;
+  readonly durationMs: number;
+}
+
+export function sandboxFailedEvent(input: SandboxFailedInput, at = new Date()): HistoryEvent {
+  return {
+    id: newId('hist'),
+    kind: 'sandbox.failed',
+    at: at.toISOString(),
+    sandboxId: input.sandboxId,
+    data: {
+      provider: input.provider,
+      engine: input.engine ?? input.provider,
+      stage: input.stage,
+      dataMode: input.dataMode,
+      code: input.code.slice(0, MAX_CODE_CHARS),
+      durationMs: input.durationMs,
+    },
+  };
+}
+
+export interface StatementOutcomeInput {
+  readonly sandboxId: string;
+  readonly contextId: string;
+  readonly sql: string;
+  readonly statementType?: string;
+  readonly risk?: string;
+  readonly category?: string;
+  readonly codes?: readonly string[];
+  /** Where execution stopped. Never includes SQL text or parameter values. */
+  readonly stage: 'parse' | 'policy' | 'database' | 'limit' | 'cancelled' | 'sandbox';
+  readonly code: string;
+  readonly durationMs?: number;
+  readonly executionId?: string;
+}
+
+/**
+ * A statement that did not run. The SQL itself is **not** stored: only a stable
+ * fingerprint, its length, the stage that stopped it and bounded reason codes.
+ * `statement.executed` is the only kind that stores statement text.
+ */
+export function statementRejectedEvent(
+  input: StatementOutcomeInput,
+  at = new Date(),
+): HistoryEvent {
+  return statementOutcomeEvent('statement.rejected', input, at);
+}
+
+export function statementFailedEvent(input: StatementOutcomeInput, at = new Date()): HistoryEvent {
+  return statementOutcomeEvent('statement.failed', input, at);
+}
+
+function statementOutcomeEvent(
+  kind: 'statement.rejected' | 'statement.failed',
+  input: StatementOutcomeInput,
+  at: Date,
+): HistoryEvent {
+  const codes = (input.codes ?? [])
+    .slice(0, MAX_CODES)
+    .map((code) => code.slice(0, MAX_CODE_CHARS));
+  return {
+    id: newId('hist'),
+    kind,
+    at: at.toISOString(),
+    sandboxId: input.sandboxId,
+    ...(input.executionId ? { executionId: input.executionId } : {}),
+    contextId: input.contextId.slice(0, MAX_LABEL_CHARS),
+    data: {
+      sqlFingerprint: sqlFingerprint(input.sql),
+      sqlLength: input.sql.length,
+      stage: input.stage,
+      code: input.code.slice(0, MAX_CODE_CHARS),
+      ...(input.statementType ? { statementType: input.statementType } : {}),
+      ...(input.risk ? { risk: input.risk } : {}),
+      ...(input.category ? { category: input.category } : {}),
+      ...(codes.length > 0 ? { codes } : {}),
+      ...(input.durationMs !== undefined ? { durationMs: input.durationMs } : {}),
+    },
+  };
+}
+
+/** Stable identifier for a statement that is never written to the journal. */
+export function sqlFingerprint(sql: string): string {
+  return sha256(sql).slice(0, 32);
+}
+
 /**
  * Where the history lives. If the ledger path was overridden (extension storage
  * or a test directory), the history follows it so the two records stay
@@ -578,6 +1004,48 @@ export function defaultHistoryPath(ledgerPath: string): string {
   const explicit = process.env.SEQUELFLOW_HISTORY_PATH?.trim();
   if (explicit) return explicit;
   return join(dirname(ledgerPath), 'review-history.jsonl');
+}
+
+interface CursorAnchor {
+  readonly at: string;
+  readonly id: string;
+}
+
+function encodeCursor(event: HistoryEvent): string {
+  return Buffer.from(JSON.stringify({ at: event.at, id: event.id }), 'utf8').toString('base64url');
+}
+
+function decodeCursor(cursor: string): CursorAnchor {
+  if (cursor.length === 0 || cursor.length > MAX_CURSOR_CHARS) {
+    throw new HistoryQueryError('HISTORY_CURSOR_INVALID', 'The history cursor is not valid.');
+  }
+  let value: unknown;
+  try {
+    value = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8'));
+  } catch {
+    throw new HistoryQueryError('HISTORY_CURSOR_INVALID', 'The history cursor is not valid.');
+  }
+  if (typeof value !== 'object' || value === null) {
+    throw new HistoryQueryError('HISTORY_CURSOR_INVALID', 'The history cursor is not valid.');
+  }
+  const candidate = value as Record<string, unknown>;
+  if (
+    typeof candidate.at !== 'string' ||
+    candidate.at.length === 0 ||
+    candidate.at.length > MAX_LABEL_CHARS ||
+    typeof candidate.id !== 'string' ||
+    candidate.id.length === 0 ||
+    candidate.id.length > MAX_LABEL_CHARS
+  ) {
+    throw new HistoryQueryError('HISTORY_CURSOR_INVALID', 'The history cursor is not valid.');
+  }
+  return { at: candidate.at, id: candidate.id };
+}
+
+/** True when `event` sorts strictly before `anchor` in newest-first order. */
+function isOlderThan(event: HistoryEvent, anchor: CursorAnchor): boolean {
+  if (event.at !== anchor.at) return event.at < anchor.at;
+  return event.id < anchor.id;
 }
 
 export function historyRetentionDaysFromEnv(fallback = 90): number {
@@ -613,13 +1081,17 @@ function parseEvent(value: unknown): HistoryEvent | undefined {
   ) {
     return undefined;
   }
+  const version = candidate.v === undefined ? 1 : candidate.v;
+  if (version !== 1 && version !== HISTORY_SCHEMA_VERSION) return undefined;
   return {
     id: candidate.id,
     kind: candidate.kind as HistoryEventKind,
     at: candidate.at,
+    v: version,
     ...(typeof candidate.sandboxId === 'string' ? { sandboxId: candidate.sandboxId } : {}),
     ...(typeof candidate.planId === 'string' ? { planId: candidate.planId } : {}),
     ...(typeof candidate.executionId === 'string' ? { executionId: candidate.executionId } : {}),
+    ...(typeof candidate.contextId === 'string' ? { contextId: candidate.contextId } : {}),
     ...(typeof candidate.targetIdentity === 'string'
       ? { targetIdentity: candidate.targetIdentity }
       : {}),
