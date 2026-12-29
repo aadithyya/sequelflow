@@ -1,9 +1,13 @@
 # Status and verification
 
-Last verified: **2026-12-29**. Environment: macOS (darwin-arm64), Node.js 26.13.1, npm 11.20.0,
+Last verified: **2026-12-29**. Local environment: macOS (darwin-arm64), Node.js 26.13.1, npm 11.20.0,
 PostgreSQL **17.12** (Homebrew, disposable cluster), VS Code **1.96.4** via `@vscode/test-electron`. No
-Docker daemon and no hosted CI runner were available; Docker real provisioning and hosted CI are
-**NOT TESTED** here and are configured in the CI workflow.
+Docker daemon was available locally; Docker real provisioning was executed by the hosted CI runner
+instead. Hosted CI run
+[`52531021570`](https://github.com/aadithyya/sequelflow/actions/runs/52531021570) (attempt 2, commit
+`5df6454`) passed all nine jobs: verify/test/package, VS Code Extension Host, Docker sandbox provider,
+native PostgreSQL 14, 15, 16, 17 and 18, and dependency audit. Results below distinguish local runs
+from hosted runs.
 
 This page separates what was actually executed from what was not. A green check means the command ran
 here and passed; it does not imply a marketplace-ready release.
@@ -37,16 +41,17 @@ here and passed; it does not imply a marketplace-ready release.
 | Native preflight fail-closed    | **PASS**           | `test/native-provider.test.ts` — rejects a PGlite endpoint and a mismatched database, and aborts provisioning before snapshot DDL                                                                                                                                                                                                                                                                                                                                                                      |
 | Native PostgreSQL 17.12         | **PASS**           | `SEQUELFLOW_NATIVE_PG_URL=… SEQUELFLOW_REQUIRE_NATIVE=1 npm run test:native` — 13/13 in 10.89 s on PostgreSQL 17.12: native integration (7), real TCP lost-`COMMIT` faults (3), and native provider conformance (3)                                                                                                                                                                                                                                                                                    |
 | Ambiguous `COMMIT` faults       | **PASS**           | `test/native-fault.test.ts` — real TCP proxy drops the connection after commit and before commit; commit-succeeded/lost-ack, commit-never-succeeded, and delayed reconciliation stay `unknown`/`resolved-*` with independent target rows, no `plan.applied`, no replay, and one attempt                                                                                                                                                                                                                |
-| Native PostgreSQL 14–18 matrix  | **NOT TESTED**     | Only 17.12 was available locally; `.github/workflows/ci.yml` runs the native suite on 14, 15, 16, 17 and 18                                                                                                                                                                                                                                                                                                                                                                                            |
-| VS Code Extension Host          | **PASS**           | `npm run test:vscode` — 11/11 in real VS Code 1.96.4: activation, commands, workbench panel/CSP, message validation, diagnostics, debounce/stale analysis, history filters/paging/stale cursors, read-only promotion status, export success/cancel/failure/privacy, crash/restart, shutdown                                                                                                                                                                                                            |
+| Native PostgreSQL 14–18 matrix  | **PASS** (hosted)  | GitHub Actions run `52531021570` (attempt 2): jobs `Native PostgreSQL 14`, `15`, `16`, `17` and `18` all **PASS** (SCRAM password auth). Locally only 17.12 was available; the local 17.12 PASS is in the row above                                                                                                                                                                                                                                                                                    |
+| VS Code Extension Host          | **PASS**           | `npm run test:vscode` — 11/11 locally in real VS Code 1.96.4: activation, commands, workbench panel/CSP, message validation, diagnostics, debounce/stale analysis, history filters/paging/stale cursors, read-only promotion status, export success/cancel/failure/privacy, crash/restart, shutdown; also **PASS** in hosted CI run `52531021570` (attempt 2 after a transient VS Code download timeout)                                                                                               |
 | Docker provider policy/unit     | **PASS**           | `test/docker-provider.test.ts` — 15/15: digest-pinned image, consent fail-closed before any command, daemon-unavailable error, non-privileged `--cap-drop ALL` limits, numeric uid/gid validation, tmpfs storage ceiling, no shell strings, cleanup of container/network/credential file on failure and close                                                                                                                                                                                          |
-| Docker real provisioning        | **NOT TESTED**     | No Docker daemon locally; `SEQUELFLOW_REQUIRE_DOCKER=1 npm run test:docker` runs real container provisioning and leftover-container/network checks in CI                                                                                                                                                                                                                                                                                                                                               |
+| Docker real provisioning        | **PASS** (hosted)  | Hosted CI job `Docker sandbox provider` **PASS** in run `52531021570` (attempt 2): real container provisioning, read/captured write, and no leftover labelled container/network. Not run locally (no Docker daemon); local unit suite is 15/15 above                                                                                                                                                                                                                                                   |
 | Performance budgets             | **PASS**           | `npm run bench` — 6/6 pre-declared budgets: analysis ≈25.1 ms for 80 statements (≈3,182 statements/s vs ≥400), history append 2,000 events 8,532 ms vs ≤15,000, history page 100 events 2.6 ms vs ≤250, history file 828,670 bytes vs ≤4 MiB, ledger append 500 plans 2,259 ms vs ≤8,000, ledger list 500 plans 0.3 ms vs ≤400                                                                                                                                                                         |
 | Production dependency audit     | **PASS**           | `npm audit --omit=dev` — 0 vulnerabilities                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | Development dependency audit    | **NOT APPLICABLE** | `npm audit` — 16 advisories (6 moderate, 8 high, 2 critical) confined to development-only packages (`vitest`/`tinypool`, `cheerio` chain) that are not shipped in the VSIX; reported separately and not a production gate                                                                                                                                                                                                                                                                              |
 | VSIX packaging                  | **PASS**           | `npm run package` — 426 files, 8.50 MB (8,909,160 bytes)                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | Packaged runtime smoke test     | **PASS**           | `npm run verify:vsix` — packaged agent reports its provider descriptor, opens a source, creates a sandbox, rejects a genuine ~20 MB result with `MESSAGE_TOO_LARGE`, captures a write, plans, **applies a promotion to a second database**, records it in the ledger, reports `promotion.status` as committed, and rejects a replay, and exports the review history with no captured row images                                                                                                        |
-| Hosted CI / release workflow    | **NOT TESTED**     | Workflows implemented and YAML parses; no GitHub Actions runner available here. First remote run is the evidence                                                                                                                                                                                                                                                                                                                                                                                       |
+| Hosted CI workflow              | **PASS**           | `.github/workflows/ci.yml` — hosted run `52531021570` attempt 2 on commit `5df6454`: all 9 jobs **PASS** (verify/package, Extension Host, Docker, native 14–18, dependency audit)                                                                                                                                                                                                                                                                                                                      |
+| Release workflow                | **NOT TESTED**     | `.github/workflows/release.yml` is implemented, but no `v*` tag has been pushed, so no release run has executed                                                                                                                                                                                                                                                                                                                                                                                        |
 | Marketplace publish             | **NOT APPLICABLE** | Pre-release; publisher must be confirmed                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 
 ## Test breakdown
@@ -74,8 +79,8 @@ here and passed; it does not imply a marketplace-ready release.
 | `test/webview-protocol.test.ts`     | 10    | Webview request contract: bounded history pages, strict rejection of paths/unknown fields/bad kinds/inverted ranges, kind-list parity with the agent, and validated `history.list` result shapes                                                                                                                                                                                                                                                                                      |
 | `test/native-integration.test.ts`   | 7     | Real PostgreSQL: empty-database guard, introspection, repeatable-read snapshot under concurrent writes, INSERT/UPDATE/DELETE, rollback, refusal matrix, durable ledger with duplicate-apply refusal, exact native `int8[]`/`numeric[]`                                                                                                                                                                                                                                                |
 | `test/native-fault.test.ts`         | 3     | Real TCP fault proxy: commit-succeeded/lost-ack, commit-never-succeeded, delayed reconciliation; independent target rows, ledger xid/`unknown`, no `plan.applied`, no replay, exactly one attempt                                                                                                                                                                                                                                                                                     |
-| `test/docker-provider.test.ts`      | 14    | Docker argument vector and security flags, exact limits, digest-only image, consent fail-closed before any command, daemon unavailable, no mutable-tag pull, cleanup of container/network/credential file on failure, descriptor gaps                                                                                                                                                                                                                                                 |
-| `test/docker-integration.test.ts`   | 1     | Real-daemon provisioning, read and captured write, and no leftover labelled container/network. Skipped unless `SEQUELFLOW_REQUIRE_DOCKER=1`; run in CI, NOT TESTED locally                                                                                                                                                                                                                                                                                                            |
+| `test/docker-provider.test.ts`      | 15    | Docker argument vector and security flags, exact limits, numeric uid/gid validation, tmpfs storage ceiling, digest-only image, consent fail-closed before any command, daemon unavailable, no mutable-tag pull, cleanup of container/network/credential file on failure, descriptor gaps                                                                                                                                                                                              |
+| `test/docker-integration.test.ts`   | 1     | Real-daemon provisioning, read and captured write, and no leftover labelled container/network. Skipped unless `SEQUELFLOW_REQUIRE_DOCKER=1`; PASS in hosted CI, NOT TESTED locally (no daemon)                                                                                                                                                                                                                                                                                        |
 | `test/vscode/run.ts` (host suite)   | 11    | Runs inside VS Code 1.96.4, not Vitest: activation, commands, panel/CSP, message validation, diagnostics, debounce/stale analysis, history, promotion status, export, crash/restart, shutdown                                                                                                                                                                                                                                                                                         |
 
 ## Packaging contents
@@ -304,7 +309,7 @@ reconciliation warning and no retry or replay. The journal gained `connection.op
 lines stay readable. Rejected and failed statements record a SQL fingerprint, length, stage, and bounded
 codes, never the SQL text. All new writes use the existing non-fatal journal path, so an unwritable
 journal still returns a warning and never fails the audited operation. The History and Promotion Status
-views are wired and typechecked but have **not** been exercised inside a real VS Code host here.
+views were wired and typechecked in M16; they were later exercised inside a real VS Code host in M17 (11/11).
 
 ## Milestone 17 evidence
 
@@ -322,23 +327,26 @@ passes 13/13, including a native-only `int8[]`/`numeric[]` rounding defect fixed
 until `pg_xact_status` resolves it, with no false success, no replay, and one attempt. A Docker PostgreSQL
 provider is implemented with a digest-pinned image, explicit consent, non-privileged container,
 `--cap-drop ALL`, read-only root, isolated network, CPU/memory/PID/storage limits, temporary credentials
-and cleanup; its policy and lifecycle are unit-tested (15/15), while real provisioning is **NOT TESTED**
-locally because no Docker daemon was available and runs in CI (`SEQUELFLOW_REQUIRE_DOCKER=1 npm run
-test:docker`). Performance budgets pass 6/6 (`npm run bench`). `.github/workflows/ci.yml` and
-`.github/workflows/release.yml` add the native 14–18 matrix, real Docker job, Extension Host job under
-`xvfb`, split production/development audit, artifact SHA-256, and tag release; neither workflow has run
-on a hosted runner here, so hosted CI and PostgreSQL 14/15/16/18 are **NOT TESTED** locally.
+and cleanup; its policy and lifecycle are unit-tested (15/15). Real provisioning is **NOT TESTED**
+locally because no Docker daemon was available, but the hosted CI job `Docker sandbox provider` passed
+real provisioning and cleanup (`SEQUELFLOW_REQUIRE_DOCKER=1 npm run test:docker`) in run `52531021570`.
+Performance budgets pass 6/6 (`npm run bench`). `.github/workflows/ci.yml` runs the native 14–18
+matrix, real Docker job, Extension Host job under `xvfb`, split production/development audit and hashed
+VSIX; hosted run `52531021570` attempt 2 (commit `5df6454`) passed all nine jobs. That run and its
+predecessors found and fixed real defects: native fault tests now pass the parsed password under
+SCRAM auth, the Alpine image's `postgres` user is 70:70 with size-limited tmpfs PGDATA, the Docker
+integration test uses the real `app.users` fixture, and debounced analysis no longer re-reads the
+active editor. `.github/workflows/release.yml` is implemented but no `v*` tag has been pushed, so the
+release workflow is **NOT TESTED**.
 
 ## What remains before a real release
 
-1. Run `.github/workflows/ci.yml` on a hosted GitHub Actions runner and confirm the native PostgreSQL
-   14–18 matrix, the real Docker provisioning job, the Extension Host job under `xvfb`, the dependency
-   audit split, and the hashed VSIX artifact.
-2. Run `SEQUELFLOW_REQUIRE_DOCKER=1 npm run test:docker` on a Docker host and confirm real container
-   provisioning and leftover-container/network cleanup. The provider is unit-tested but real
-   provisioning is **NOT TESTED** locally.
-3. Run the native suite against PostgreSQL 14, 15, 16 and 18 (configured in CI; only 17.12 was
-   available locally), including TLS modes and authentication methods beyond local trust/password.
+1. Run `.github/workflows/release.yml` on a `v*` tag and confirm the release assets and SHA-256 file.
+   The CI workflow is green on hosted run `52531021570`; the release workflow has not executed.
+2. Repeat `SEQUELFLOW_REQUIRE_DOCKER=1 npm run test:docker` on a local Docker host; real provisioning
+   passed in hosted CI, but this machine has no daemon.
+3. Include TLS modes and authentication methods beyond local trust and CI's SCRAM password auth in
+   future native runs; PostgreSQL 14–18 passed in hosted CI with password auth.
 4. Verify concurrent sequence behavior against a native server (including whether a sequence table lock
    blocks `nextval()`); until then, run promotions while application writers are quiescent.
 5. Exercise the native save dialog, `SecretStorage` input prompts, window reload, and multi-root
@@ -358,10 +366,12 @@ on a hosted runner here, so hosted CI and PostgreSQL 14/15/16/18 are **NOT TESTE
 ## Honest bottom line
 
 The code builds, typechecks, lints, formats cleanly, and passes 252 unit/integration tests, 13 native
-PostgreSQL 17.12 checks, 11 checks inside a real VS Code 1.96.4 Extension Host, 6 performance budgets,
-and the packaged-agent smoke test. The extension now runs against a real editor, a real PostgreSQL
-server, and a genuine lost `COMMIT`, and the Docker sandbox provider is implemented rather than marked
-"not implemented". The remaining unproven claims are the ones that need environments absent from this
-machine: hosted CI/release workflows and PostgreSQL 14/15/16/18, real Docker container provisioning,
-and the few manually driven VS Code surfaces. Treat 0.1.0 as production-qualified on the tested paths
-and a configured-but-not-yet-run CI release candidate until those remote runs are green.
+PostgreSQL 17.12 checks locally, 11 checks inside a real VS Code 1.96.4 Extension Host, 6 performance
+budgets, and the packaged-agent smoke test. Hosted CI run `52531021570` (attempt 2, commit `5df6454`)
+passed all nine jobs: PostgreSQL 14–18, real Docker provisioning and cleanup, the Extension Host under
+`xvfb`, verify/package with artifact hashing, and the dependency audit. The extension runs against a
+real editor, real PostgreSQL servers, genuine lost `COMMIT` faults, and a real Docker container. The
+remaining unproven claims are the tag-triggered release workflow, local real-Docker execution on this
+machine, TLS/auth modes beyond trust and SCRAM password, and the manually driven VS Code surfaces.
+Treat 0.1.0 as production-qualified on the tested paths; a release candidate still requires a green
+tag-triggered release run.

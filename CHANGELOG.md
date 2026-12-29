@@ -352,9 +352,16 @@ Initial pre-release.
 - Debounced analysis analyzes the document carried by the edit event instead of re-reading the active
   editor, so an edit is not dropped if focus moves while the timer is pending.
 
+### Verified (Milestone 17)
+
+- Hosted CI run `52531021570` (attempt 2, commit `5df6454`) passed all nine jobs: verify/test/package,
+  VS Code Extension Host, real Docker sandbox provisioning, native PostgreSQL 14–18, and dependency
+  audit. The tag-triggered release workflow has not run because no `v*` tag has been pushed.
+
 ### Known limitations
 
 See [docs/LIMITATIONS.md](docs/LIMITATIONS.md). Notable: no schema promotion, no `MERGE`/CTE
-promotion, one agent per history file, Docker is not a hard security boundary, and neither real Docker
-provisioning nor the GitHub Actions workflows were executed in this environment. The extension itself
-was run in a real VS Code host and against native PostgreSQL 17.12.
+promotion, one agent per history file, and Docker is not a hard security boundary. Real Docker
+provisioning passed in hosted CI but was not executed locally (no daemon); the release workflow has
+not run. The extension was run in a real VS Code host, against native PostgreSQL 17.12 locally and
+14–18 in hosted CI.

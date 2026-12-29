@@ -14,8 +14,9 @@ does **not** do so the tool is not mistaken for a general migration platform.
   parity from a successful sandbox.
 - A **Docker PostgreSQL sandbox** provider is implemented and opt-in
   (`sequelflow.sandbox.provider = "docker"`, pinned image, explicit consent). It is not the default and
-  a Docker failure is never replaced by PGlite. It was **not** executed against a real Docker daemon in
-  this environment; the real-daemon test is gated by `SEQUELFLOW_REQUIRE_DOCKER=1` and runs in CI.
+  a Docker failure is never replaced by PGlite. The real-daemon test (`SEQUELFLOW_REQUIRE_DOCKER=1`)
+  passed in hosted CI (run `52531021570`), provisioning a real pinned container and cleaning up every
+  labelled resource; it was **not** executed locally because this machine has no Docker daemon.
   Docker is not a hard security boundary against a hostile Docker administrator, and the logical
   snapshot still omits grants, roles, extensions, publications, subscriptions and server processes.
 - An experimental native PostgreSQL provider exists in the source tree but is **not exposed** through
@@ -274,10 +275,13 @@ These are areas that have **not** been verified in the development environment:
   `statement.failed` event stores a truncated SHA-256 fingerprint, the SQL length, the stage, the code,
   and bounded reason codes. That is enough to correlate events and see why a statement did not run,
   but it is not the statement. Statements that did execute keep their text, as they did in Milestone 15.
-- **No Docker daemon and no hosted CI runner were available.** The Docker provider is implemented and
-  its argument vector, consent, digest, limits and cleanup are unit-tested; real provisioning is
-  NOT TESTED here and runs in CI. The CI and release workflows are committed but have not executed on a
-  runner. The exact commands are in [MILESTONE-17.md](MILESTONE-17.md#14-residual-gaps).
+- **No Docker daemon was available locally.** The Docker provider's argument vector, consent, digest,
+  limits and cleanup are unit-tested locally (15/15); real provisioning passed in hosted CI run
+  `52531021570` but was not repeated on this machine. The CI workflow also passed all nine jobs on
+  that run; the tag-triggered release workflow has not executed because no `v*` tag has been pushed.
+  Native tests passed locally on PostgreSQL 17.12 and in hosted CI on 14–18 with SCRAM password auth;
+  TLS and other authentication modes remain untested. The exact commands are in
+  [MILESTONE-17.md](MILESTONE-17.md#14-residual-gaps).
 
 See [STATUS.md](STATUS.md) for the exact matrix, [MILESTONE-1.md](MILESTONE-1.md) for the hardening
 acceptance report, [MILESTONE-2.md](MILESTONE-2.md) for provider fidelity and conformance evidence, and

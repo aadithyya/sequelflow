@@ -8,9 +8,13 @@ Two workflows live in `.github/workflows/`:
 The schedule matters because two of the inputs move without a commit: dependency advisories and the
 upstream PostgreSQL image. A weekly run reports both.
 
-> **Execution status.** These workflows are committed and reviewed, but they have **not** run on a
-> GitHub Actions runner from this environment. The local equivalents below are what was executed.
-> See [STATUS.md](STATUS.md) and [MILESTONE-17.md](MILESTONE-17.md) for the honest matrix.
+> **Execution status.** `ci.yml` has run on GitHub Actions: run
+> [`52531021570`](https://github.com/aadithyya/sequelflow/actions/runs/52531021570) attempt 2 on commit
+> `5df6454` passed all nine jobs (verify/test/package, VS Code Extension Host, Docker sandbox provider,
+> native PostgreSQL 14–18, dependency audit). Its earlier attempts exposed and fixed real native-SCRAM,
+> Docker Alpine user/storage, Docker fixture and host-debounce defects, plus one transient VS Code
+> download timeout. `release.yml` has **not** run because no `v*` tag has been pushed. See
+> [STATUS.md](STATUS.md) and [MILESTONE-17.md](MILESTONE-17.md) for the honest matrix.
 
 ## Jobs
 

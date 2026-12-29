@@ -30,9 +30,11 @@ operation. Those remain documented limitations.
 - PostgreSQL **17.12** (Homebrew), disposable cluster at `test/.tmp/native-pg`, port 55432, socket
   `test/.tmp`; started with `LC_ALL=en_US.UTF-8`.
 - VS Code **1.96.4** (darwin-arm64) downloaded by `@vscode/test-electron` into `.vscode-test/`.
-- Docker daemon **not available** in this environment. The Docker provider is implemented and
-  CI-configured, but real provisioning is marked NOT TESTED here.
-- No GitHub Actions runner was available; workflow execution is NOT TESTED here.
+- Docker daemon **not available locally**. Real provisioning was unavailable on this machine and was
+  executed by the hosted CI runner instead.
+- No local GitHub Actions runner was available. The workflows were pushed to GitHub and run on hosted
+  runners: CI run `52531021570` (attempt 2, commit `5df6454`) passed all nine jobs. The tag-triggered
+  release workflow remains **NOT TESTED** because no `v*` tag has been pushed.
 
 Disk was inspected before and after the large downloads. Only regenerable data
 (`.vscode-test`, `test/.tmp`, build output, `node_modules` caches) was removed; no source, ledger,
@@ -90,6 +92,19 @@ block and development-only advisories are reported. A weekly schedule re-runs th
 advisory or a moved upstream image is noticed without a commit. `.github/workflows/release.yml` builds,
 verifies, hashes and publishes a VSIX for a `v*` tag.
 
+**Defects found by the hosted runs.** The first CI run failed all five native jobs because
+`test/native-fault.test.ts` opened its source connection with an empty password, working under local
+trust auth but failing SCRAM in CI; it now passes the parsed password. It also failed real Docker
+provisioning because the pinned Alpine image's `postgres` user is UID/GID 70, not 999, and a local
+volume does not accept `volume-opt=size`; the provider now runs as 70:70 with size-limited tmpfs PGDATA
+and runtime directories. The second run proved native 14–18, Docker and the Extension Host job mostly
+green; it caught the Docker test writing to a non-existent `public.accounts` table instead of the
+`app.users` fixture, an export-status timing race in the host test, and debounced analysis reading the
+active editor instead of the document carried by the edit event (which drops an edit if focus moved).
+All were fixed. The third run's Extension Host job hit a transient VS Code download timeout
+(`ETIMEDOUT` to `update.code.visualstudio.com`) before executing; re-running the failed job passed.
+Run `52531021570` attempt 2 on commit `5df6454` passed all nine jobs.
+
 **Performance gate.** `npm run bench` runs the real parser, history log and promotion ledger against
 pre-declared budgets and fails when a budget is exceeded.
 
@@ -122,6 +137,8 @@ Result: **PASS**, 11/11 checks:
 The earlier assertion failures were test assumptions about VS Code (webview URI scheme, asynchronous
 `state` messages, diagnostic codes that did not exist) plus the two real defects listed in section 3.
 The suite also exposed a teardown crash (SIGSEGV) in an early run; the final suite exits 0 consistently.
+The hosted Extension Host job under `xvfb` passed the same 11/11 checks in run `52531021570` attempt 2
+(after a transient VS Code download timeout on the prior attempt).
 
 Not covered: the native save dialog itself, `SecretStorage` prompts, and window reload/multi-root
 workspaces. Those are manual checks, listed in section 14.
@@ -145,7 +162,9 @@ repeatable-read snapshot under concurrent writes; `INSERT`/`UPDATE`/`DELETE`; ro
 violation; stale, duplicate, tampered, expired, target-mismatched, RLS-blocked and unknown-xid
 promotion refusal; durable ledger with duplicate-apply refusal; exact `int8[]`/`numeric[]` elements.
 
-The 14–18 range is exercised by the CI matrix. Only 17.12 was executed here.
+The 14–18 range was executed by the hosted CI matrix: jobs `Native PostgreSQL 14`, `15`, `16`, `17`
+and `18` all passed in run `52531021570` attempt 2 with SCRAM password authentication. Locally only
+17.12 was executed (with trust auth); TLS and other authentication modes remain untested.
 
 ## 6. Ambiguous COMMIT fault injection
 
@@ -175,10 +194,11 @@ mutable tag, and cleanup of container/network/credential directory on failure.
 
 `test/docker-integration.test.ts` is a real-daemon test gated by `SEQUELFLOW_REQUIRE_DOCKER=1`. It
 builds a snapshot from PGlite, provisions a real container, executes a read and a captured write,
-closes the session, and proves no labelled container or network remains. It runs in CI.
+closes the session, and proves no labelled container or network remains. It ran in hosted CI and the
+`Docker sandbox provider` job passed in run `52531021570` attempt 2.
 
-**NOT TESTED here:** this machine has no Docker daemon, so the real-daemon test and the CI Docker job
-were not executed. They are implemented and CI-configured; the exact commands are in section 14.
+**NOT TESTED locally:** this machine has no Docker daemon, so the real-daemon test was not executed
+here. It was executed successfully by the hosted runner; the exact command is in section 14.
 
 ## 8. CI and release pipeline
 
@@ -192,8 +212,9 @@ See `.github/workflows/ci.yml` and `.github/workflows/release.yml`.
 - `audit`: production audit blocking; development audit reported in the job summary.
 - `release`: same gates on a tag, artifact hash, GitHub release assets.
 
-**NOT TESTED here:** neither workflow has been executed on a GitHub Actions runner. The YAML is
-committed and reviewed; it is not evidence of a green remote run.
+**Executed on hosted runners:** CI run `52531021570` attempt 2 on commit `5df6454` passed all nine
+jobs (`Verify, test and package`, `Native PostgreSQL 14–18`, `Docker sandbox provider`,
+`VS Code Extension Host`, `Dependency audit`). The earlier runs and their fixes are listed in section 3. **NOT TESTED:** `release.yml`, because no `v*` tag has been pushed.
 
 ## 9. Performance budgets
 
@@ -270,17 +291,20 @@ here.
 | `npm run bench`                                     | PASS 6/6 budgets                  |
 | `npm audit --omit=dev`                              | PASS, 0 vulnerabilities           |
 | `npm run package` + `npm run verify:vsix`           | PASS                              |
-| Docker daemon                                       | NOT TESTED (absent)               |
-| GitHub Actions                                      | NOT TESTED (no runner)            |
+| Docker daemon (local)                               | NOT TESTED (absent)               |
+| Hosted CI workflow (`52531021570`, attempt 2)       | PASS 9/9 jobs on commit `5df6454` |
+| Release workflow (`v*` tag)                         | NOT TESTED (no tag pushed)        |
 
 ## 14. Residual gaps
 
-1. **Docker real provisioning** — NOT TESTED here. Command on a Docker host:
+1. **Docker real provisioning locally** — NOT TESTED here (no daemon); passed on the hosted runner in
+   CI run `52531021570`. Local command on a Docker host:
    `SEQUELFLOW_REQUIRE_DOCKER=1 npm run test:docker`.
-2. **Hosted CI** — NOT TESTED here. Command after pushing: open the Actions run for the branch and
-   confirm the `native-conformance` matrix, `docker-sandbox`, `vscode-extension-host`, `audit` and
-   `verify` jobs. The first remote run is the evidence.
-3. **PostgreSQL 14, 15, 16, 18** — NOT TESTED here (only 17.12). CI covers the matrix.
+2. **Release workflow** — NOT TESTED. `.github/workflows/release.yml` requires a `v*` tag; no tag has
+   been pushed. Hosted CI run `52531021570` attempt 2 passed all nine CI jobs on commit `5df6454`.
+3. **PostgreSQL 14, 15, 16, 18 locally / TLS and other auth** — hosted CI passed 14–18 with SCRAM
+   password auth; local runs used 17.12 with trust auth. TLS and auth modes beyond those remain
+   untested.
 4. **Native save dialog and `SecretStorage` prompts** — manual check; headless automation would
    require OS-level UI scripting, which is not part of this suite.
 5. **One agent per history file** — still assumed; two agents on the same journal are not locked.
@@ -292,22 +316,22 @@ here.
 
 ## 15. Scorecard
 
-| Area                                       | Status                            |
-| ------------------------------------------ | --------------------------------- |
-| Real VS Code Extension Host                | PASS                              |
-| Native PostgreSQL ≥17                      | PASS                              |
-| Native PostgreSQL 14–18 matrix             | NOT TESTED locally, CI-configured |
-| Real ambiguous COMMIT                      | PASS                              |
-| Docker provider implementation             | PASS (unit)                       |
-| Docker real provisioning                   | NOT TESTED locally, CI-configured |
-| CI pipeline                                | NOT TESTED locally, implemented   |
-| Release pipeline                           | NOT TESTED locally, implemented   |
-| Performance budgets                        | PASS                              |
-| Production dependency audit                | PASS                              |
-| VSIX package and packaged-agent smoke test | PASS                              |
+| Area                                       | Status                             |
+| ------------------------------------------ | ---------------------------------- |
+| Real VS Code Extension Host                | PASS locally and hosted CI         |
+| Native PostgreSQL ≥17                      | PASS locally (17.12) and hosted CI |
+| Native PostgreSQL 14–18 matrix             | PASS hosted CI; only 17.12 locally |
+| Real ambiguous COMMIT                      | PASS locally and hosted CI (SCRAM) |
+| Docker provider implementation             | PASS (unit 15/15 locally)          |
+| Docker real provisioning                   | PASS hosted CI; NOT TESTED locally |
+| CI pipeline                                | PASS hosted CI run `52531021570`   |
+| Release pipeline                           | NOT TESTED (no `v*` tag)           |
+| Performance budgets                        | PASS                               |
+| Production dependency audit                | PASS                               |
+| VSIX package and packaged-agent smoke test | PASS                               |
 
-Honest summary: M17 turns the most important previously-unverified claims into executed evidence on
-this machine — a real editor, a real server, real lost acknowledgements — and it removes the
-“not implemented” status of the Docker provider. It does not prove hosted CI or a real container,
-because neither environment exists here. Those two rows are the remaining gap between “verified
-pre-release” and “production-qualified”.
+Honest summary: M17 turns the most important previously-unverified claims into executed evidence —
+a real editor, real PostgreSQL 14–18 servers under SCRAM, real lost acknowledgements, and a real
+Docker container with cleanup — and hosted CI is green on commit `5df6454`. The tag-triggered release
+workflow, local Docker-on-this-machine, TLS/auth beyond trust/SCRAM, and manual VS Code surfaces
+remain unproven. Those are the remaining gap between “verified pre-release” and a published release.

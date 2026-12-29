@@ -5,10 +5,10 @@ local PostgreSQL sandbox, analyzes SQL with the real PostgreSQL parser, captures
 sandbox statements make, and lets you promote a reviewed subset to a real database.
 
 > **Status: 0.1.0, pre-release.** The build, typecheck, lint, and test suite pass. The extension has
-> been exercised inside a real VS Code 1.96.4 Extension Host, against a native PostgreSQL server, and
-> through real lost-`COMMIT` faults. A Docker sandbox provider is implemented; real container
-> provisioning and the GitHub Actions pipeline have not been executed in this environment. No release
-> has been published. See [docs/STATUS.md](docs/STATUS.md) for the verification matrix,
+> been exercised inside a real VS Code 1.96.4 Extension Host, against native PostgreSQL 14–18 on hosted
+> CI (17.12 locally), and through real lost-`COMMIT` faults. The Docker sandbox provider provisions and
+> cleans up a real container in hosted CI. Hosted CI is green; the tag-triggered release workflow has
+> not run and no release has been published. See [docs/STATUS.md](docs/STATUS.md) for the verification matrix,
 > [docs/MILESTONE-17.md](docs/MILESTONE-17.md) for production-qualification evidence, and
 > [docs/LIMITATIONS.md](docs/LIMITATIONS.md) for known gaps. Do not treat this as a general-purpose
 > migration tool.
@@ -182,15 +182,15 @@ SequelFlow 0.1.0 is intentionally incomplete. The most important limitations:
 - The default sandbox is **PGlite** (a single-user WASM build), not a real PostgreSQL server. Some
   server features, extensions, roles, and concurrency behavior differ.
 - A **Docker PostgreSQL sandbox** provider is implemented and opt-in. It requires a Docker daemon,
-  an explicit consent setting, and a pinned image; it was **not** executed against a real daemon in
-  this environment (CI implements that check). Docker is not a hard security boundary against a
-  hostile Docker administrator.
+  an explicit consent setting, and a pinned image; real provisioning and cleanup passed in hosted CI,
+  but were not executed locally (no daemon on this machine). Docker is not a hard security boundary
+  against a hostile Docker administrator.
 - An experimental native PostgreSQL provider exists but is **not exposed** through the extension. The
   native _conformance_ path is exercised against PostgreSQL in tests, but the extension does not offer
   a native sandbox provider.
 - PGlite does not enforce `statement_timeout`; the agent enforces timeouts by terminating the worker.
-- Live behavior has been verified against PostgreSQL 17.12 here and is covered by a 14–18 CI matrix;
-  only 17.12 was executed in this environment.
+- Live behavior has been verified against PostgreSQL 17.12 locally and against PostgreSQL 14–18 in
+  hosted CI (SCRAM password auth); TLS and other authentication modes remain untested.
 - Sequence advancement is not transactional and is not serialized against concurrent `nextval()`
   callers. Gaps are safe, but run promotions while writers that use the sequence are quiescent.
 - Schema changes are sandbox-only and cannot be promoted.
