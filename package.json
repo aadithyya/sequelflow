@@ -144,7 +144,7 @@
           "type": "boolean",
           "default": false,
           "scope": "window",
-          "description": "Explicitly allow SequelFlow to create and remove Docker containers, networks and volumes for sandboxes. Off by default; the Docker provider refuses to provision without it."
+          "description": "Explicitly allow SequelFlow to create and remove Docker containers and networks for sandboxes. Off by default; the Docker provider refuses to provision without it."
         },
         "sequelflow.sandbox.docker.image": {
           "type": "string",
@@ -182,7 +182,7 @@
           "minimum": 128,
           "maximum": 8192,
           "scope": "window",
-          "description": "Size in MiB of the disposable PostgreSQL data volume. It is destroyed with the container."
+          "description": "Size in MiB of the disposable tmpfs-backed PostgreSQL data directory. It is destroyed with the container."
         }
       }
     },

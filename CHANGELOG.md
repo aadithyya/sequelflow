@@ -312,8 +312,9 @@ Initial pre-release.
 - **Docker PostgreSQL sandbox provider.** Opt-in (`sequelflow.sandbox.provider = "docker"`, explicit
   consent), digest-pinned image, non-privileged container with `--cap-drop ALL`,
   `no-new-privileges`, read-only root, non-root user, isolated network, loopback-only random port, and
-  CPU/memory/swap/PID/storage limits. Credentials pass through a mode-0600 temporary env file; the
-  container, volume, network and credential directory are removed on close and on failure. Docker
+  CPU/memory/swap/PID/storage limits with size-limited tmpfs PGDATA and runtime directories.
+  Credentials pass through a mode-0600 temporary env file; the container, tmpfs data, network and
+  credential directory are removed on close and on failure. Docker
   failures fail closed and are never replaced by PGlite.
 - **`hello.features.dockerSandbox`** and descriptor kinds `docker-postgres` / isolation
   `docker-container`.
@@ -344,6 +345,10 @@ Initial pre-release.
 - A Docker image tag can no longer be used in place of a digest.
 - A Docker sandbox cannot provision before consent is explicitly granted.
 - A failed Docker provision removes its container, network and credential file.
+- The Docker sandbox runs as the pinned Alpine image's real `postgres` user (70:70) and uses
+  size-limited tmpfs mounts for PGDATA instead of an unsupported local-volume `size` option.
+- The ambiguous-`COMMIT` native fault test passes the parsed connection password to the source
+  connection, so it works under SCRAM authentication in CI as well as local trust auth.
 
 ### Known limitations
 

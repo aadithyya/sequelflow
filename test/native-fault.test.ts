@@ -227,7 +227,7 @@ async function runAmbiguousCommit(
       connectionId: 'src',
       purpose: 'source',
       config: nativeTarget(sourceDatabase).config,
-      password: '',
+      password: parsed.password,
     });
     await call('sandbox.create', {
       sandboxId: 'sbx_fault',
@@ -307,7 +307,7 @@ async function runAmbiguousCommit(
       connectionId: 'src',
       purpose: 'source',
       config: nativeTarget(sourceDatabase).config,
-      password: '',
+      password: parsed.password,
     });
     await restartCall('connection.open', {
       connectionId: 'tgt',

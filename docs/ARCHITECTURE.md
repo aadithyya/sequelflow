@@ -107,9 +107,11 @@ The agent creates sandboxes through `SandboxProvider`, not through the worker cl
   unless `SEQUELFLOW_DOCKER_CONSENT=1` (`sequelflow.sandbox.docker.consent`) is set. The image must be
   pinned by `@sha256:` digest. The container is non-privileged: `--cap-drop ALL`,
   `no-new-privileges`, read-only root, non-root user, an isolated network, a loopback-only random host
-  port, and CPU, memory/swap, PID and data-volume limits. Credentials are passed in a mode-0600
-  temporary env file, never argv or a shell string. The container, its anonymous volume, the network
-  and the credential directory are removed on failure and on close. A Docker failure is never
+  port, and CPU, memory/swap, PID and storage limits. PGDATA and the runtime/socket directories are
+  size-limited tmpfs mounts owned by the non-root container user (70:70 on the pinned Alpine image),
+  so the root filesystem stays read-only and no host volume is created. Credentials are passed in a
+  mode-0600 temporary env file, never argv or a shell string. The container, its tmpfs data, the
+  network and the credential directory are removed on failure and on close. A Docker failure is never
   replaced by PGlite.
 
 `hello` and `sandbox.create` include a descriptor that declares the engine, reported server version,

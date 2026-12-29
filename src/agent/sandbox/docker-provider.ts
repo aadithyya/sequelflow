@@ -25,6 +25,7 @@ export const DEFAULT_DOCKER_IMAGE =
 const DIGESTED_IMAGE = /^[a-z0-9][a-z0-9._/-]*(?::[A-Za-z0-9._-]+)?@sha256:[a-f0-9]{64}$/;
 const DATABASE_NAME = /^sequelflow_sandbox_[a-z0-9_]{1,40}$/;
 const CONTAINER_NAME = /^sequelflow-sbx-[a-f0-9]{12}$/;
+const DOCKER_USER = /^([0-9]{1,7}):([0-9]{1,7})$/;
 
 export interface DockerResourceLimits {
   /** CPU cores, as accepted by `--cpus`. */
@@ -44,6 +45,13 @@ export const DEFAULT_DOCKER_LIMITS: DockerResourceLimits = {
   dataVolumeMb: 1024,
 };
 
+/**
+ * Numeric uid:gid to run the container as. The pinned alpine image creates
+ * `postgres` as 70:70. Override it when pinning a digest for an image whose
+ * postgres user has a different uid.
+ */
+export const DEFAULT_DOCKER_USER = '70:70';
+
 export interface DockerProviderOptions {
   /**
    * Explicit consent to create Docker resources. Provisioning fails closed
@@ -51,6 +59,7 @@ export interface DockerProviderOptions {
    */
   readonly consent: boolean;
   readonly image?: string;
+  readonly user?: string;
   readonly database?: string;
   readonly limits?: Partial<DockerResourceLimits>;
   readonly dockerPath?: string;
@@ -73,7 +82,7 @@ export type DockerExec = (
 const DOCKER_GAPS = [
   'Docker daemon access is a powerful host capability. The container is not a hard security boundary against a compromised Docker administrator or a hostile local user.',
   'The logical snapshot does not reproduce ownership, grants, extensions, roles, publications, subscriptions or server processes.',
-  'The anonymous PGDATA volume is destroyed with the container; nothing survives a sandbox reset.',
+  'The tmpfs-backed PGDATA directory is destroyed with the container; nothing survives a sandbox reset or host reboot.',
   'Container CPU, memory, process and storage limits bound resource use but do not make a hostile SQL workload safe to run against untrusted code.',
 ] as const;
 
@@ -100,12 +109,15 @@ export function dockerSandboxDescriptor(): SandboxProviderDescriptor {
  */
 export function dockerRunArgs(input: {
   readonly image: string;
+  readonly user?: string;
   readonly containerName: string;
   readonly networkName: string;
   readonly envFile: string;
   readonly limits: DockerResourceLimits;
 }): string[] {
   const { image, containerName, networkName, envFile, limits } = input;
+  const user = input.user ?? DEFAULT_DOCKER_USER;
+  const [uid, gid] = dockerUser(user);
   return [
     'run',
     '--detach',
@@ -125,16 +137,16 @@ export function dockerRunArgs(input: {
     'no-new-privileges:true',
     '--read-only',
     '--user',
-    '999:999',
-    // The image's PGDATA is owned by the postgres user. A named volume keeps
-    // that ownership, unlike a root-owned tmpfs, so the server can start
-    // without root or extra capabilities.
-    '--mount',
-    `type=volume,dst=/var/lib/postgresql/data,volume-opt=size=${limits.dataVolumeMb}m`,
+    user,
+    // PGDATA and the runtime/socket directories are size-limited tmpfs mounts.
+    // They are owned by the container user and disappear with the container,
+    // so a read-only root filesystem needs no writable volume on the host.
     '--tmpfs',
-    '/var/run/postgresql:rw,noexec,nosuid,size=16m,mode=1777',
+    `/var/lib/postgresql/data:rw,noexec,nosuid,size=${limits.dataVolumeMb}m,mode=0700,uid=${uid},gid=${gid}`,
     '--tmpfs',
-    '/tmp:rw,noexec,nosuid,size=64m,mode=1777',
+    `/var/run/postgresql:rw,noexec,nosuid,size=16m,mode=3777,uid=${uid},gid=${gid}`,
+    '--tmpfs',
+    `/tmp:rw,noexec,nosuid,size=64m,mode=1777,uid=${uid},gid=${gid}`,
     '--memory',
     `${limits.memoryMb}m`,
     '--memory-swap',
@@ -149,8 +161,22 @@ export function dockerRunArgs(input: {
   ];
 }
 
+function dockerUser(user: string): readonly [string, string] {
+  const match = DOCKER_USER.exec(user);
+  const uid = match?.[1];
+  const gid = match?.[2];
+  if (!uid || !gid) {
+    throw new SandboxProviderError(
+      'DOCKER_USER_INVALID',
+      'The Docker sandbox user must be numeric uid:gid.',
+    );
+  }
+  return [uid, gid];
+}
+
 export class DockerPostgresSandboxProvider implements SandboxProvider {
   private readonly image: string;
+  private readonly user: string;
   private readonly database: string;
   private readonly limits: DockerResourceLimits;
   private readonly dockerPath: string;
@@ -158,6 +184,7 @@ export class DockerPostgresSandboxProvider implements SandboxProvider {
 
   constructor(private readonly options: DockerProviderOptions) {
     this.image = options.image?.trim() || DEFAULT_DOCKER_IMAGE;
+    this.user = options.user?.trim() || DEFAULT_DOCKER_USER;
     this.database = options.database?.trim() || 'sequelflow_sandbox_docker';
     this.limits = { ...DEFAULT_DOCKER_LIMITS, ...options.limits };
     this.dockerPath = options.dockerPath?.trim() || 'docker';
@@ -166,6 +193,12 @@ export class DockerPostgresSandboxProvider implements SandboxProvider {
       throw new SandboxProviderError(
         'DOCKER_IMAGE_NOT_PINNED',
         `The Docker sandbox image must be pinned by sha256 digest, not a mutable tag: ${this.image}`,
+      );
+    }
+    if (!DOCKER_USER.test(this.user)) {
+      throw new SandboxProviderError(
+        'DOCKER_USER_INVALID',
+        'The Docker sandbox user must be numeric uid:gid.',
       );
     }
     if (!DATABASE_NAME.test(this.database)) {
@@ -243,6 +276,7 @@ export class DockerPostgresSandboxProvider implements SandboxProvider {
 
       const args = dockerRunArgs({
         image: this.image,
+        user: this.user,
         containerName,
         networkName,
         envFile,

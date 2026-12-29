@@ -11,7 +11,7 @@ hosted service.
 | Connection passwords                                             | VS Code `SecretStorage`                   | Encrypted by VS Code's secret storage backend. Never written to settings or logs by SequelFlow. |
 | Selected source/target profile IDs                               | VS Code workspace state                   | Convenience only.                                                                               |
 | Sandbox data (schema and copied rows)                            | In-memory inside the local agent / PGlite | Disposed when the sandbox or agent is closed.                                                   |
-| Docker sandbox data                                              | A disposable container volume             | Destroyed with the container on close or failure; it does not survive a reset.                  |
+| Docker sandbox data                                              | A size-limited tmpfs inside the container | Destroyed with the container on close, failure, or container stop; it does not survive a reset. |
 | Docker sandbox credentials                                       | A temporary mode-0600 env file            | A random per-sandbox password, removed with its directory after provisioning.                   |
 | Promotion plans and captured changes                             | In-memory inside the local agent          | Bounded and discarded after apply, reset, destroy, or agent exit.                               |
 | Promotion ledger (`promotion-ledger.jsonl`)                      | VS Code extension storage                 | Append-only attempt records (plan id, digests, target identity, xid, status). Never pruned.     |

@@ -82,7 +82,7 @@ describe('docker run argument vector', () => {
     expect(value('--cap-drop')).toBe('ALL');
     expect(value('--security-opt')).toBe('no-new-privileges:true');
     expect(args).toContain('--read-only');
-    expect(value('--user')).toBe('999:999');
+    expect(value('--user')).toBe('70:70');
   });
 
   it('publishes only on loopback with an ephemeral port', () => {
@@ -96,9 +96,21 @@ describe('docker run argument vector', () => {
     expect(value('--memory')).toBe('1024m');
     expect(value('--memory-swap')).toBe('1024m');
     expect(value('--pids-limit')).toBe('96');
+    expect(args.find((argument) => argument.startsWith('/var/lib/postgresql/data:'))).toBe(
+      '/var/lib/postgresql/data:rw,noexec,nosuid,size=2048m,mode=0700,uid=70,gid=70',
+    );
+    expect(args).toContain('/var/run/postgresql:rw,noexec,nosuid,size=16m,mode=3777,uid=70,gid=70');
+    expect(args).toContain('/tmp:rw,noexec,nosuid,size=64m,mode=1777,uid=70,gid=70');
+  });
+
+  it('rejects a shell-like or non-numeric container user', () => {
     expect(
-      args.find((argument) => argument.startsWith('type=volume,dst=/var/lib/postgresql/data')),
-    ).toBe('type=volume,dst=/var/lib/postgresql/data,volume-opt=size=2048m');
+      () =>
+        new DockerPostgresSandboxProvider({
+          consent: true,
+          user: 'root; rm -rf /',
+        }),
+    ).toThrow(/numeric uid:gid/);
   });
 
   it('passes the pinned digest image and no shell string', () => {

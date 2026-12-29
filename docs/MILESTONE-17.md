@@ -70,11 +70,12 @@ showed the defect because it returns `BigInt`.
 - requires explicit consent (`sequelflow.sandbox.docker.consent`) and fails before touching the daemon
   without it;
 - runs the container non-privileged with `--cap-drop ALL`, `no-new-privileges`, a read-only root,
-  a non-root user, an isolated network, a loopback-only random host port, and CPU, memory/swap,
-  PID and data-volume limits;
+  a non-root user (70:70, the `postgres` uid/gid of the pinned Alpine image), an isolated network, a
+  loopback-only random host port, and CPU, memory/swap, PID and storage limits. PGDATA and the
+  runtime/socket directories are size-limited tmpfs mounts, so no host volume is created;
 - passes credentials through a mode-0600 temporary env file, never argv or a shell string;
-- removes the container (with its anonymous volume), the network, and the credential directory on
-  failure and on close;
+- removes the container (with its tmpfs data), the network, and the credential directory on failure
+  and on close;
 - reports a descriptor with `kind: docker-postgres`, `isolation: docker-container`, native server
   fidelity, and explicit gaps.
 
@@ -166,7 +167,7 @@ rollback.
 
 ## 7. Docker sandbox provider
 
-Implemented as described in section 3. `test/docker-provider.test.ts` (14 tests) runs without a daemon
+Implemented as described in section 3. `test/docker-provider.test.ts` (15 tests) runs without a daemon
 and pins the security-relevant facts: the exact argument vector, `--cap-drop ALL`,
 `no-new-privileges`, read-only root, non-root user, loopback-only port, limits, digest-only image,
 temporary env file, consent refusal before any command, daemon-unavailable fail-closed, no pull of a
