@@ -18,6 +18,7 @@ import { ConnectionManager, connectionIdentity, type OpenConnection } from './co
 import { SandboxWorkerError } from './sandbox/sandbox-worker-client';
 import type { SandboxProvider, SandboxSession } from './sandbox/provider';
 import { PgliteSandboxProvider, SandboxProviderError } from './sandbox/provider';
+import { DockerPostgresSandboxProvider } from './sandbox/docker-provider';
 import { buildPromotionPlan } from './promotion/plan';
 import { applyPromotion, PromotionError } from './promotion/apply';
 import {
@@ -128,6 +129,7 @@ export class AgentServer {
   private readonly ledger: FilePromotionLedger;
   private readonly history: HistoryLog;
   private readonly options: AgentServerOptions;
+  private readonly sandboxProviderInstance: SandboxProvider;
 
   constructor(options: AgentServerOptions) {
     this.options = options;
@@ -138,6 +140,7 @@ export class AgentServer {
       retentionDays: options.historyRetentionDays ?? historyRetentionDaysFromEnv(),
       storeImages: options.historyStoreImages ?? historyStoreImagesFromEnv(),
     });
+    this.sandboxProviderInstance = createSandboxProvider(options.workerPath);
   }
 
   async handle(raw: unknown): Promise<AgentResponse> {
@@ -189,7 +192,7 @@ export class AgentServer {
             nodeVersion: process.version,
             features: {
               sandbox: descriptor.kind,
-              dockerSandbox: false,
+              dockerSandbox: descriptor.kind === 'docker-postgres',
               promotion: ['INSERT', 'UPDATE', 'DELETE'],
               provider: descriptor,
             },
@@ -1106,15 +1109,21 @@ export class AgentServer {
   }
 
   private async listHistory(p: MethodParams<'history.list'>): Promise<unknown> {
-    return this.history.list({
-      ...(p.limit !== undefined ? { limit: p.limit } : {}),
-      ...(p.cursor !== undefined ? { cursor: p.cursor } : {}),
-      ...(p.kinds !== undefined ? { kinds: p.kinds } : {}),
-      ...(p.from !== undefined ? { from: p.from } : {}),
-      ...(p.to !== undefined ? { to: p.to } : {}),
-      ...(p.contextId !== undefined ? { contextId: p.contextId } : {}),
-      ...(p.planId !== undefined ? { planId: p.planId } : {}),
-    });
+    try {
+      return await this.history.list({
+        ...(p.limit !== undefined ? { limit: p.limit } : {}),
+        ...(p.cursor !== undefined ? { cursor: p.cursor } : {}),
+        ...(p.kinds !== undefined ? { kinds: p.kinds } : {}),
+        ...(p.from !== undefined ? { from: p.from } : {}),
+        ...(p.to !== undefined ? { to: p.to } : {}),
+        ...(p.contextId !== undefined ? { contextId: p.contextId } : {}),
+        ...(p.planId !== undefined ? { planId: p.planId } : {}),
+      });
+    } catch (error) {
+      // Cursor and range failures carry codes the UI shows. Without this the
+      // IPC boundary would flatten them into AGENT_FAILURE.
+      throw mapError(error);
+    }
   }
 
   private async exportHistory(p: MethodParams<'history.export'>): Promise<unknown> {
@@ -1214,7 +1223,7 @@ export class AgentServer {
   }
 
   private sandboxProvider(): SandboxProvider {
-    return new PgliteSandboxProvider({ workerPath: this.options.workerPath });
+    return this.sandboxProviderInstance;
   }
 
   private requireSandbox(sandboxId: string): SandboxRecord {
@@ -1332,4 +1341,60 @@ function mapError(error: unknown): AgentError {
     return new AgentError('INVALID_DATA', 'Internal data validation failed.');
   }
   return new AgentError('OPERATION_FAILED', errorMessage(error));
+}
+
+/**
+ * Sandbox provider selection is explicit. `pglite` is the default lightweight
+ * engine; `docker` is only used when requested, so a Docker failure is never
+ * silently replaced by PGlite. Docker also requires an explicit consent flag.
+ */
+function createSandboxProvider(workerPath: string): SandboxProvider {
+  const mode = (process.env.SEQUELFLOW_SANDBOX_PROVIDER ?? 'pglite').trim().toLowerCase();
+  if (mode === 'pglite' || mode === '') {
+    return new PgliteSandboxProvider({ workerPath });
+  }
+  if (mode !== 'docker') {
+    throw new AgentError(
+      'SANDBOX_PROVIDER_UNKNOWN',
+      `Unknown sandbox provider "${mode}". Supported values are pglite and docker.`,
+    );
+  }
+  return new DockerPostgresSandboxProvider({
+    consent: process.env.SEQUELFLOW_DOCKER_CONSENT === '1',
+    ...(process.env.SEQUELFLOW_DOCKER_IMAGE ? { image: process.env.SEQUELFLOW_DOCKER_IMAGE } : {}),
+    limits: dockerLimitsFromEnv(),
+  });
+}
+
+function positiveNumber(value: string | undefined): number | undefined {
+  if (!value) return undefined;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
+}
+
+function positiveInteger(value: string | undefined): number | undefined {
+  const parsed = positiveNumber(value);
+  return parsed !== undefined && Number.isInteger(parsed) ? parsed : undefined;
+}
+
+function dockerLimitsFromEnv(): {
+  cpus?: number;
+  memoryMb?: number;
+  pids?: number;
+  dataVolumeMb?: number;
+} {
+  return {
+    ...(positiveNumber(process.env.SEQUELFLOW_DOCKER_CPUS) !== undefined
+      ? { cpus: positiveNumber(process.env.SEQUELFLOW_DOCKER_CPUS) }
+      : {}),
+    ...(positiveInteger(process.env.SEQUELFLOW_DOCKER_MEMORY_MB) !== undefined
+      ? { memoryMb: positiveInteger(process.env.SEQUELFLOW_DOCKER_MEMORY_MB) }
+      : {}),
+    ...(positiveInteger(process.env.SEQUELFLOW_DOCKER_PIDS) !== undefined
+      ? { pids: positiveInteger(process.env.SEQUELFLOW_DOCKER_PIDS) }
+      : {}),
+    ...(positiveInteger(process.env.SEQUELFLOW_DOCKER_DATA_MB) !== undefined
+      ? { dataVolumeMb: positiveInteger(process.env.SEQUELFLOW_DOCKER_DATA_MB) }
+      : {}),
+  };
 }

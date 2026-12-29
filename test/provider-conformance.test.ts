@@ -14,6 +14,7 @@ import {
 } from '../src/agent/sandbox/conformance';
 import type { SnapshotArtifact } from '../src/agent/sandbox/snapshot';
 import type { ConnectionConfig, SslMode } from '../src/core/connection/types';
+import { dropNativeDatabase, resetNativeDatabase } from './native-helpers';
 
 let workerPath: string;
 let artifact: SnapshotArtifact;
@@ -94,14 +95,21 @@ describe('sandbox provider conformance', () => {
     'passes against a native PostgreSQL sandbox database',
     async () => {
       const { config, password } = parsePostgresUrl(nativeUrl as string);
+      // The provider refuses a database that already contains objects, so each
+      // conformance run starts from an empty disposable database.
+      await resetNativeDatabase(config.database);
       const provider = new NativeSandboxProvider({ config, password });
-      const report = await runSandboxConformance(provider, artifact);
-      expectFailures(report);
-      expect(report.provider.kind).toBe('native-postgres');
-      expect(report.provider.engine).toBe('postgres');
-      expect(report.provider.fidelity.nativeServer).toBe(true);
-      expect(report.provider.fidelity.timeoutEnforcement).toBe('postgres');
-      expect(report.provider.serverVersion).not.toMatch(/PGlite/i);
+      try {
+        const report = await runSandboxConformance(provider, artifact);
+        expectFailures(report);
+        expect(report.provider.kind).toBe('native-postgres');
+        expect(report.provider.engine).toBe('postgres');
+        expect(report.provider.fidelity.nativeServer).toBe(true);
+        expect(report.provider.fidelity.timeoutEnforcement).toBe('postgres');
+        expect(report.provider.serverVersion).not.toMatch(/PGlite/i);
+      } finally {
+        await dropNativeDatabase(config.database);
+      }
     },
     180_000,
   );

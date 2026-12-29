@@ -5,8 +5,11 @@ local PostgreSQL sandbox, analyzes SQL with the real PostgreSQL parser, captures
 sandbox statements make, and lets you promote a reviewed subset to a real database.
 
 > **Status: 0.1.0, pre-release.** The build, typecheck, lint, and test suite pass. The extension has
-> not yet been exercised inside a running VS Code instance, and no release has been published. See
-> [docs/STATUS.md](docs/STATUS.md) for the verification matrix and
+> been exercised inside a real VS Code 1.96.4 Extension Host, against a native PostgreSQL server, and
+> through real lost-`COMMIT` faults. A Docker sandbox provider is implemented; real container
+> provisioning and the GitHub Actions pipeline have not been executed in this environment. No release
+> has been published. See [docs/STATUS.md](docs/STATUS.md) for the verification matrix,
+> [docs/MILESTONE-17.md](docs/MILESTONE-17.md) for production-qualification evidence, and
 > [docs/LIMITATIONS.md](docs/LIMITATIONS.md) for known gaps. Do not treat this as a general-purpose
 > migration tool.
 
@@ -52,8 +55,9 @@ different schema. SequelFlow makes the experiment disposable and the promotion e
 
 - VS Code 1.90 or newer.
 - Node.js 20.11 or newer for development and packaging.
-- A PostgreSQL server for the source and/or target profiles. The sandbox itself is embedded (PGlite)
-  and needs no server or Docker.
+- A PostgreSQL server for the source and/or target profiles. The default sandbox is embedded (PGlite)
+  and needs no server. A Docker sandbox is optional: PostgreSQL 17.6 container, Docker daemon, and
+  explicit consent (`sequelflow.sandbox.docker.consent`). See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Getting started (development)
 
@@ -175,15 +179,18 @@ not delete history files for you, so remove them from extension storage if you n
 
 SequelFlow 0.1.0 is intentionally incomplete. The most important limitations:
 
-- The sandbox is **PGlite** (a single-user WASM build), not a Docker PostgreSQL server. Some server
-  features, extensions, roles, and concurrency behavior differ from a real server.
-- Docker sandbox provisioning is **not implemented**. The only wired sandbox provider is the embedded
-  PGlite worker.
-- An experimental native PostgreSQL provider exists but is **not exposed** through the extension. It
-  has not been run against a native server here.
+- The default sandbox is **PGlite** (a single-user WASM build), not a real PostgreSQL server. Some
+  server features, extensions, roles, and concurrency behavior differ.
+- A **Docker PostgreSQL sandbox** provider is implemented and opt-in. It requires a Docker daemon,
+  an explicit consent setting, and a pinned image; it was **not** executed against a real daemon in
+  this environment (CI implements that check). Docker is not a hard security boundary against a
+  hostile Docker administrator.
+- An experimental native PostgreSQL provider exists but is **not exposed** through the extension. The
+  native _conformance_ path is exercised against PostgreSQL in tests, but the extension does not offer
+  a native sandbox provider.
 - PGlite does not enforce `statement_timeout`; the agent enforces timeouts by terminating the worker.
-- Live behavior against a native PostgreSQL server has not been verified in this environment; the
-  wire-protocol path is covered by tests against the PGlite socket server.
+- Live behavior has been verified against PostgreSQL 17.12 here and is covered by a 14–18 CI matrix;
+  only 17.12 was executed in this environment.
 - Sequence advancement is not transactional and is not serialized against concurrent `nextval()`
   callers. Gaps are safe, but run promotions while writers that use the sequence are quiescent.
 - Schema changes are sandbox-only and cannot be promoted.
@@ -201,7 +208,9 @@ Full details: [docs/LIMITATIONS.md](docs/LIMITATIONS.md). The Milestone 1 harden
 [docs/MILESTONE-4.md](docs/MILESTONE-4.md); typed protocol evidence is in
 [docs/MILESTONE-5.md](docs/MILESTONE-5.md); CI native-conformance evidence is in
 [docs/MILESTONE-6.md](docs/MILESTONE-6.md); client request-validation evidence is in
-[docs/MILESTONE-7.md](docs/MILESTONE-7.md).
+[docs/MILESTONE-7.md](docs/MILESTONE-7.md); production-qualification evidence (real VS Code host,
+native PostgreSQL, lost `COMMIT`, Docker provider, CI/release, performance) is in
+[docs/MILESTONE-17.md](docs/MILESTONE-17.md).
 
 ## License
 

@@ -38,7 +38,10 @@ boundary the design is supposed to enforce:
   silently trusted,
 - a malformed agent response being accepted as validated state after the response-contract check
   should have rejected it,
-- path traversal or code execution in the agent or sandbox worker.
+- path traversal or code execution in the agent or sandbox worker,
+- Docker sandbox isolation escaping its declared limits (capabilities, privileges, host networking,
+  writable host paths, or image mutability),
+- a Docker sandbox leaving containers, networks, volumes, or credential files behind.
 
 Issues that require the user to deliberately run destructive SQL in their own sandbox, or that only
 reflect documented limitations (see `docs/LIMITATIONS.md`), are usually out of scope.
@@ -49,3 +52,9 @@ reflect documented limitations (see `docs/LIMITATIONS.md`), are usually out of s
 - Treat the local agent process as holding the credentials you supply for the duration of a session.
 - Do not run SequelFlow against databases you would not allow a local tool to modify through the
   promotion path.
+- The Docker sandbox is opt-in. It requires the Docker daemon, an explicit consent setting, and a
+  digest-pinned image. Docker is not a hard security boundary against a hostile Docker administrator
+  or a local user who can already control the daemon; enable it only when that trust model is
+  acceptable. SequelFlow removes the container, network, volume, and temporary credential file on
+  close and on failure, but a host crash can leave labelled resources behind
+  (`docker ps -a --filter label=sequelflow.sandbox=true`).

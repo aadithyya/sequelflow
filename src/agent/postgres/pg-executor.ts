@@ -2,6 +2,11 @@ import { Client } from 'pg';
 import type { ConnectionConfig, SslMode } from '../../core/connection/types';
 import type { QueryResult, SqlExecutor, SqlTransaction, TransactionOptions } from './executor';
 import { CommitOutcomeUnknownError } from './executor';
+import { installExactNumericArrayParsers } from './pg-type-parsers';
+
+// Do this before any client can parse a row. The driver's default int8[] and
+// numeric[] parsers round elements past 2^53; SequelFlow keeps them as text.
+installExactNumericArrayParsers();
 
 interface PgQueryResult {
   readonly rows: Record<string, unknown>[];

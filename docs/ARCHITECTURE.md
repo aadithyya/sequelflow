@@ -98,13 +98,24 @@ The agent creates sandboxes through `SandboxProvider`, not through the worker cl
   wraps `SandboxWorkerClient`.
 - `SessionSandboxProvider` provisions `SandboxDatabase` over any `SqlExecutor`. It exists so the
   embedded engine and an experimental native engine share the same snapshot, capture, and limit code.
-- `NativeSandboxProvider` is **not wired into `AgentServer`**. It connects with `PgExecutor` and fails
+- `NativeSandboxProvider` is **not exposed by the extension**. It connects with `PgExecutor` and fails
   closed unless the database is empty, named with the `sequelflow_sandbox_` prefix, writable, not a
-  PGlite endpoint, and grants `CREATE` on the database and `public`.
+  PGlite endpoint, and grants `CREATE` on the database and `public`. It is used by the native
+  conformance and integration tests against a disposable server.
+- `DockerPostgresSandboxProvider` runs a real PostgreSQL container. It is selected explicitly with
+  `SEQUELFLOW_SANDBOX_PROVIDER=docker` (the `sequelflow.sandbox.provider` setting) and fails closed
+  unless `SEQUELFLOW_DOCKER_CONSENT=1` (`sequelflow.sandbox.docker.consent`) is set. The image must be
+  pinned by `@sha256:` digest. The container is non-privileged: `--cap-drop ALL`,
+  `no-new-privileges`, read-only root, non-root user, an isolated network, a loopback-only random host
+  port, and CPU, memory/swap, PID and data-volume limits. Credentials are passed in a mode-0600
+  temporary env file, never argv or a shell string. The container, its anonymous volume, the network
+  and the credential directory are removed on failure and on close. A Docker failure is never
+  replaced by PGlite.
 
 `hello` and `sandbox.create` include a descriptor that declares the engine, reported server version,
 isolation model, and fidelity (`nativeServer`, timeout enforcement, catalog parity, wire protocol, and
-known gaps). The descriptor has a protocol schema and is validated as part of the `hello` response
+known gaps). `hello.features.dockerSandbox` is true only when the active provider is the Docker
+provider. The descriptor has a protocol schema and is validated as part of the `hello` response
 contract; it is informational and does not grant privileges. `src/agent/sandbox/conformance.ts` runs the
 same twelve checks through any provider, including exact `bigint`/`numeric` scalar and array capture.
 

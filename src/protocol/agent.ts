@@ -37,10 +37,10 @@ const historyDaySchema = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
  */
 export const sandboxProviderDescriptorSchema = z
   .object({
-    kind: z.enum(['pglite-worker', 'pglite-session', 'native-postgres']),
+    kind: z.enum(['pglite-worker', 'pglite-session', 'native-postgres', 'docker-postgres']),
     engine: z.enum(['pglite', 'postgres']),
     serverVersion: z.string().min(1).max(500).nullable(),
-    isolation: z.enum(['worker-thread', 'database-session']),
+    isolation: z.enum(['worker-thread', 'database-session', 'docker-container']),
     fidelity: z
       .object({
         nativeServer: z.boolean(),

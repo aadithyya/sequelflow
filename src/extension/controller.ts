@@ -4,7 +4,7 @@ import type { ConnectionProfile } from '../core/connection/types';
 import type { TableInfo } from '../agent/postgres/introspect';
 import { analyzeSql, type SqlAnalysis } from '../core/policy/analyze';
 import { PostgresSqlParser } from '../core/sql/parser';
-import { AgentClient, AgentClientError } from './agent-client';
+import { AgentClient, AgentClientError, type AgentHello } from './agent-client';
 import { ProfileStore } from './profile-store';
 import type { MethodName, MethodParams, MethodResult } from '../protocol/agent';
 import {
@@ -42,11 +42,15 @@ interface LastPlan {
 
 export class WorkbenchPanel {
   private panel: vscode.WebviewPanel | undefined;
+  private htmlText: string | undefined;
+  private receivedMessages = 0;
+  private readonly captured: HostMessage[] = [];
 
   constructor(
     private readonly extensionUri: vscode.Uri,
     private readonly onMessage: (message: unknown) => void,
     private readonly onReady: () => void,
+    private readonly capture = false,
   ) {}
 
   reveal(): void {
@@ -65,7 +69,11 @@ export class WorkbenchPanel {
       },
     );
     this.panel.webview.html = this.html(this.panel.webview);
-    this.panel.webview.onDidReceiveMessage((message) => this.onMessage(message));
+    this.htmlText = this.panel.webview.html;
+    this.panel.webview.onDidReceiveMessage((message) => {
+      this.receivedMessages += 1;
+      this.onMessage(message);
+    });
     this.panel.onDidDispose(() => {
       this.panel = undefined;
     });
@@ -73,7 +81,35 @@ export class WorkbenchPanel {
   }
 
   post(message: HostMessage): void {
+    if (this.capture) {
+      this.captured.push(message);
+      if (this.captured.length > 500) this.captured.shift();
+    }
     void this.panel?.webview.postMessage(message);
+  }
+
+  /** Extension Host test probe: the HTML handed to the real webview. */
+  testHtml(): string | undefined {
+    return this.htmlText;
+  }
+
+  /** Extension Host test probe: messages the host sent to the webview. */
+  testMessages(): readonly HostMessage[] {
+    return this.captured;
+  }
+
+  testClearMessages(): void {
+    this.captured.length = 0;
+  }
+
+  /** How many messages the real webview has posted to the host. */
+  testReceivedCount(): number {
+    return this.receivedMessages;
+  }
+
+  /** Drives the same receive handler the real webview drives. */
+  async testDispatch(message: unknown): Promise<void> {
+    await Promise.resolve(this.onMessage(message));
   }
 
   get visible(): boolean {
@@ -110,6 +146,16 @@ export class WorkbenchPanel {
   }
 }
 
+/**
+ * Extension Host test seams. Production never sets these: the save dialog is
+ * always chosen by the extension host user, and webview traffic is not retained.
+ */
+export interface ControllerHooks {
+  readonly captureWebview?: boolean;
+  readonly pickExportPath?: (defaultUri: vscode.Uri) => Promise<vscode.Uri | undefined>;
+  readonly onExportDialog?: (defaultUri: vscode.Uri) => void;
+}
+
 export class SequelFlowController implements vscode.Disposable {
   private readonly parser = new PostgresSqlParser();
   private readonly diagnostics: vscode.DiagnosticCollection;
@@ -129,12 +175,14 @@ export class SequelFlowController implements vscode.Disposable {
     private readonly context: vscode.ExtensionContext,
     private readonly agent: AgentClient,
     private readonly profiles: ProfileStore,
+    private readonly hooks: ControllerHooks = {},
   ) {
     this.diagnostics = vscode.languages.createDiagnosticCollection('sequelflow');
     this.panel = new WorkbenchPanel(
       context.extensionUri,
       (message) => void this.handleWebview(message),
       () => this.pushState(),
+      hooks.captureWebview === true,
     );
     this.selectedSourceId = context.workspaceState.get<string>('sequelflow.selectedSource');
     this.selectedTargetId = context.workspaceState.get<string>('sequelflow.selectedTarget');
@@ -179,7 +227,12 @@ export class SequelFlowController implements vscode.Disposable {
       .get<number>('analysis.debounceMs', 350);
     this.analysisTimer = setTimeout(() => {
       const editor = vscode.window.activeTextEditor;
-      if (editor?.document === document) void this.analyzeDocument(editor);
+      // Compare by URI, not object identity: the API may hand back a distinct
+      // TextDocument wrapper for the same open document, and the analysis of the
+      // document being edited must not be suppressed by that.
+      if (editor?.document.uri.toString() === document.uri.toString()) {
+        void this.analyzeDocument(editor);
+      }
     }, debounce);
   }
 
@@ -565,12 +618,16 @@ export class SequelFlowController implements vscode.Disposable {
       return;
     }
     const stamp = exported.exportedAt.slice(0, 10);
-    const target = await vscode.window.showSaveDialog({
-      title: 'Export SequelFlow review history',
-      saveLabel: 'Export',
-      filters: { JSON: ['json'] },
-      defaultUri: vscode.Uri.file(`sequelflow-history-${stamp}.json`),
-    });
+    const defaultUri = vscode.Uri.file(`sequelflow-history-${stamp}.json`);
+    this.hooks.onExportDialog?.(defaultUri);
+    const target = this.hooks.pickExportPath
+      ? await this.hooks.pickExportPath(defaultUri)
+      : await vscode.window.showSaveDialog({
+          title: 'Export SequelFlow review history',
+          saveLabel: 'Export',
+          filters: { JSON: ['json'] },
+          defaultUri,
+        });
     if (!target) return;
     const document = JSON.stringify(
       {
@@ -594,6 +651,72 @@ export class SequelFlowController implements vscode.Disposable {
     if (this.analysisTimer) clearTimeout(this.analysisTimer);
     this.diagnostics.dispose();
     this.panel.dispose();
+  }
+
+  // --- Extension Host test probes -----------------------------------------
+  // These read state that a real webview observes. They do not alter behavior.
+
+  testAgentVersion(): string | undefined {
+    return this.agentVersion;
+  }
+
+  testAgentPid(): number | undefined {
+    return this.agent.pid;
+  }
+
+  async testAgentHello(): Promise<AgentHello> {
+    return this.agent.hello();
+  }
+
+  testPanelHtml(): string | undefined {
+    return this.panel.testHtml();
+  }
+
+  testPanelVisible(): boolean {
+    return this.panel.visible;
+  }
+
+  testWebviewReceivedCount(): number {
+    return this.panel.testReceivedCount();
+  }
+
+  testHostMessages(): readonly HostMessage[] {
+    return this.panel.testMessages();
+  }
+
+  testClearHostMessages(): void {
+    this.panel.testClearMessages();
+  }
+
+  async testDispatchWebview(message: unknown): Promise<void> {
+    await this.panel.testDispatch(message);
+  }
+
+  async testAgentRequest<T>(method: string, params: unknown): Promise<T> {
+    return this.agent.request<T>(method, params);
+  }
+
+  /**
+   * Run the real analysis path for a document that the host has shown. Returns
+   * the parser error instead of hiding it behind a notification, so the
+   * Extension Host suite can distinguish "no diagnostics" from "analysis failed".
+   */
+  async testAnalyzeDocument(uri: vscode.Uri): Promise<{ codes: string[]; error?: string }> {
+    const editor = vscode.window.visibleTextEditors.find(
+      (candidate) => candidate.document.uri.toString() === uri.toString(),
+    );
+    if (!editor) return { codes: [], error: 'The document has no visible editor.' };
+    try {
+      await this.analyzeDocument(editor);
+    } catch (error) {
+      return {
+        codes: [],
+        error: error instanceof Error ? error.message : String(error),
+      };
+    }
+    return {
+      codes: vscode.languages.getDiagnostics(uri).map((diagnostic) => String(diagnostic.code)),
+    };
   }
 
   private async handleWebview(raw: unknown): Promise<void> {
@@ -1278,35 +1401,55 @@ export class SequelFlowController implements vscode.Disposable {
   private applyDiagnostics(document: vscode.TextDocument, analysis: SqlAnalysis): void {
     const diagnostics: vscode.Diagnostic[] = [];
     if (analysis.issue) {
-      diagnostics.push(
-        new vscode.Diagnostic(
-          toRange(analysis.issue.range),
-          `SequelFlow: ${analysis.issue.message}`,
-          vscode.DiagnosticSeverity.Error,
-        ),
+      const diagnostic = new vscode.Diagnostic(
+        toRange(analysis.issue.range),
+        `SequelFlow: ${analysis.issue.message}`,
+        vscode.DiagnosticSeverity.Error,
       );
+      diagnostic.code = analysis.issue.code;
+      diagnostics.push(diagnostic);
     }
     for (const statement of analysis.statements) {
       if (statement.policy.sandboxBlockers.length > 0) {
-        diagnostics.push(
-          new vscode.Diagnostic(
-            toRange(statement.range),
-            `SequelFlow: ${statement.policy.sandboxBlockers
-              .map((reason) => reason.message)
-              .join(' ')}`,
-            vscode.DiagnosticSeverity.Error,
-          ),
+        const blocker = statement.policy.sandboxBlockers[0];
+        const diagnostic = new vscode.Diagnostic(
+          toRange(statement.range),
+          `SequelFlow: ${statement.policy.sandboxBlockers
+            .map((reason) => reason.message)
+            .join(' ')}`,
+          vscode.DiagnosticSeverity.Error,
         );
+        // The policy reason code is stable and lets a user filter the Problems
+        // panel by cause instead of matching prose.
+        if (blocker) diagnostic.code = blocker.code;
+        diagnostics.push(diagnostic);
       } else if (statement.policy.promotionBlockers.length > 0) {
-        diagnostics.push(
-          new vscode.Diagnostic(
-            toRange(statement.range),
-            `SequelFlow sandbox-only: ${statement.policy.promotionBlockers
-              .map((reason) => reason.message)
-              .join(' ')}`,
-            vscode.DiagnosticSeverity.Warning,
-          ),
+        const blocker = statement.policy.promotionBlockers[0];
+        const diagnostic = new vscode.Diagnostic(
+          toRange(statement.range),
+          `SequelFlow sandbox-only: ${statement.policy.promotionBlockers
+            .map((reason) => reason.message)
+            .join(' ')}`,
+          vscode.DiagnosticSeverity.Warning,
         );
+        if (blocker) diagnostic.code = blocker.code;
+        diagnostics.push(diagnostic);
+      } else {
+        // A statement can be allowed in the sandbox yet still need a visible
+        // warning, for example an unbounded DELETE. Silence would let a
+        // destructive statement look as safe as a SELECT.
+        const reason = statement.policy.reasons.find(
+          (candidate) => candidate.severity === 'warning' || candidate.severity === 'error',
+        );
+        if (reason) {
+          const diagnostic = new vscode.Diagnostic(
+            toRange(statement.range),
+            `SequelFlow: ${reason.message}`,
+            vscode.DiagnosticSeverity.Warning,
+          );
+          diagnostic.code = reason.code;
+          diagnostics.push(diagnostic);
+        }
       }
     }
     this.diagnostics.set(document.uri, diagnostics);

@@ -3,23 +3,43 @@ import path from 'node:path';
 import { AgentClient } from './agent-client';
 import { ProfileStore } from './profile-store';
 import { SequelFlowController } from './controller';
+import { createTestApi, createTestState, testHooksFor } from './test-api';
 
 let controller: SequelFlowController | undefined;
 let agent: AgentClient | undefined;
 
-export function activate(context: vscode.ExtensionContext): void {
+export function activate(context: vscode.ExtensionContext): unknown {
   const profileStore = new ProfileStore(context);
   const agentPath = path.join(context.extensionPath, 'dist', 'agent.js');
   const config = vscode.workspace.getConfiguration('sequelflow');
+  const ledgerPath = path.join(context.globalStorageUri.fsPath, 'promotion-ledger.jsonl');
+  const historyPath = path.join(context.globalStorageUri.fsPath, 'review-history.jsonl');
+  // Only the Extension Host suite sets this. A normal activation keeps the
+  // production seams empty and returns undefined, exactly as before.
+  const testState = process.env.SEQUELFLOW_E2E === '1' ? createTestState() : undefined;
   agent = new AgentClient({
     agentPath,
-    ledgerPath: path.join(context.globalStorageUri.fsPath, 'promotion-ledger.jsonl'),
-    historyPath: path.join(context.globalStorageUri.fsPath, 'review-history.jsonl'),
+    ledgerPath,
+    historyPath,
     historyRetentionDays: config.get<number>('history.retentionDays', 90),
     historyStoreImages: config.get<boolean>('history.storeImages', false),
+    sandboxProvider: config.get<'pglite' | 'docker'>('sandbox.provider', 'pglite'),
+    dockerConsent: config.get<boolean>('sandbox.docker.consent', false),
+    dockerImage: config.get<string>('sandbox.docker.image', '') || undefined,
+    dockerLimits: {
+      cpus: config.get<number>('sandbox.docker.cpus', 1),
+      memoryMb: config.get<number>('sandbox.docker.memoryMb', 768),
+      pids: config.get<number>('sandbox.docker.pids', 128),
+      dataVolumeMb: config.get<number>('sandbox.docker.dataVolumeMb', 1024),
+    },
     onExit: (message) => controller?.handleAgentExit(message),
   });
-  controller = new SequelFlowController(context, agent, profileStore);
+  controller = new SequelFlowController(
+    context,
+    agent,
+    profileStore,
+    testState ? testHooksFor(testState) : {},
+  );
 
   const register = (command: string, handler: () => unknown): void => {
     context.subscriptions.push(
@@ -74,9 +94,26 @@ export function activate(context: vscode.ExtensionContext): void {
   );
 
   void controller.initialize();
+
+  if (testState && agent) {
+    return createTestApi({
+      state: testState,
+      controller,
+      agent,
+      storagePath: context.globalStorageUri.fsPath,
+      ledgerPath,
+      historyPath,
+      shutdown,
+    });
+  }
+  return undefined;
 }
 
 export async function deactivate(): Promise<void> {
+  await shutdown();
+}
+
+async function shutdown(): Promise<void> {
   controller?.dispose();
   controller = undefined;
   await agent?.dispose();

@@ -11,6 +11,8 @@ hosted service.
 | Connection passwords                                             | VS Code `SecretStorage`                   | Encrypted by VS Code's secret storage backend. Never written to settings or logs by SequelFlow. |
 | Selected source/target profile IDs                               | VS Code workspace state                   | Convenience only.                                                                               |
 | Sandbox data (schema and copied rows)                            | In-memory inside the local agent / PGlite | Disposed when the sandbox or agent is closed.                                                   |
+| Docker sandbox data                                              | A disposable container volume             | Destroyed with the container on close or failure; it does not survive a reset.                  |
+| Docker sandbox credentials                                       | A temporary mode-0600 env file            | A random per-sandbox password, removed with its directory after provisioning.                   |
 | Promotion plans and captured changes                             | In-memory inside the local agent          | Bounded and discarded after apply, reset, destroy, or agent exit.                               |
 | Promotion ledger (`promotion-ledger.jsonl`)                      | VS Code extension storage                 | Append-only attempt records (plan id, digests, target identity, xid, status). Never pruned.     |
 | Review history (`review-history.jsonl`)                          | VS Code extension storage                 | Append-only journal of sandboxes, statements, connections and plans. Pruned by age (90 days).   |
@@ -20,7 +22,10 @@ hosted service.
 
 - The extension talks to its local agent over the agent process's standard input/output.
 - The agent connects to the PostgreSQL servers **you configure**. It makes no other network requests.
-- The sandbox is embedded and does not listen on a network port.
+- The default embedded sandbox does not listen on a network port.
+- The optional Docker sandbox publishes PostgreSQL on `127.0.0.1` only, on a random host port, on an
+  isolated container network. It pulls the pinned image from the container registry when the image is
+  not present locally; that is the only outbound request SequelFlow makes on its behalf.
 - The PGlite socket server is used only by the test suite, not by the shipped extension.
 
 ## Logs and error reporting

@@ -12,11 +12,15 @@ does **not** do so the tool is not mistaken for a general migration platform.
   `nativeServer: false`, `timeoutEnforcement: "worker-termination"`, `catalog: "partial"`, and
   `wireProtocol: "embedded"` describe the default PGlite worker; consumers must not infer native-server
   parity from a successful sandbox.
-- **Docker sandbox provisioning is not implemented.** The agent reports `dockerSandbox: false`.
-- An experimental native PostgreSQL provider exists in the source tree but is **not wired into the
-  agent or extension**. It refuses any database whose name does not start with `sequelflow_sandbox_`,
-  any database that already contains user relations or routines, a read-only standby, and an endpoint
-  that reports PGlite. It has **not** been executed against a native server in this environment.
+- A **Docker PostgreSQL sandbox** provider is implemented and opt-in
+  (`sequelflow.sandbox.provider = "docker"`, pinned image, explicit consent). It is not the default and
+  a Docker failure is never replaced by PGlite. It was **not** executed against a real Docker daemon in
+  this environment; the real-daemon test is gated by `SEQUELFLOW_REQUIRE_DOCKER=1` and runs in CI.
+  Docker is not a hard security boundary against a hostile Docker administrator, and the logical
+  snapshot still omits grants, roles, extensions, publications, subscriptions and server processes.
+- An experimental native PostgreSQL provider exists in the source tree but is **not exposed** through
+  the extension. Its conformance and preflight paths are executed against PostgreSQL 17.12 in tests,
+  but the extension UI only offers the embedded and Docker engines.
 - The shared session executor path can run over PGlite for conformance, but it has no thread to
   terminate. Its descriptor declares `timeoutEnforcement: "none"` because PGlite ignores
   `statement_timeout`.
@@ -235,44 +239,45 @@ Sequence advancement:
 
 These are areas that have **not** been verified in the development environment:
 
-- **No native PostgreSQL server was available.** The `pg` source/target path has not been run against
-  a real server here. Full agent flows are tested against the PGlite **socket server**, which speaks
-  the PostgreSQL wire protocol but is not a native server. TLS negotiation, authentication methods,
-  `pg_stat_ssl` reporting, commit-failure classification, and concurrent sequence behavior are
-  therefore unverified against a native server.
-- **Native sandbox conformance was skipped.** `test/provider-conformance.test.ts` runs the same suite
-  against a native provider only when `SEQUELFLOW_NATIVE_PG_URL` points at an empty
-  `sequelflow_sandbox_*` database. Without that access, the native provision/execute/sequence checks
-  remain **NOT TESTED**. The preflight is tested against a PGlite endpoint and fails closed.
-- **Exact numeric capture was verified only on the embedded engine.** PGlite returns `bigint` as
-  `BigInt` and `numeric`/`interval` as text; the code also handles the node-postgres shapes (decimal
-  strings and a `postgres-interval` object), but those shapes were not observed against a native server
-  here.
-- **Plan coverage was verified only on the embedded engine.** `test/coverage.test.ts` and the agent
-  end-to-end test prove the selector and apply-time mismatch logic against PGlite. A native server's
-  collation, `TimeZone`, and driver value shapes have not been observed; those differences are exactly
-  what the coverage check is intended to catch, so a native run may surface new false or true
-  mismatches.
-- **Commit-loss recovery was verified only by simulation.** `test/agent-e2e.test.ts` rewrites the last
-  ledger snapshot to `pending` and resolves it through `pg_xact_status` on PGlite. A real lost `COMMIT`
-  on a native server, and the server's handling of very old or future xids, were not observed.
-- **No VS Code binary or Extension Development Host was available.** Activation, command wiring,
-  webview rendering (including the History view and Promotion Status card), CSP behavior, and
-  `SecretStorage` interactions are typechecked and bundled but not exercised in a running editor.
-- **The review history was verified only on the embedded engine and in the packaged agent.**
-  `test/history.test.ts`, `test/agent-e2e.test.ts`, and `npm run verify:vsix` prove the journal, its
-  paging and cursor, its filters, its retention, its corruption handling, and its export against
-  PGlite. The History view, the Export button, the save dialog, and the settings notice were not
-  exercised inside a VS Code host. A page is computed by scanning the already-parsed journal in
-  memory; the file is capped at 64 MiB, so a page never re-reads the file, but a filter that matches
-  nothing still scans every retained event. Diagnostics are per agent process and reset when it
-  restarts. One agent process per history file is assumed; concurrent tail repair or retention
-  rewrite from two agents is not locked.
+- **Only PostgreSQL 17.12 was executed here.** A disposable Homebrew cluster was used for conformance,
+  promotion and lost-`COMMIT` faults. PostgreSQL 14, 15, 16 and 18 are covered by the CI matrix, not by
+  a local run. TLS modes and authentication methods beyond local trust/password were not exercised
+  locally; the PGlite socket path remains the only transport tested for some client shapes.
+- **The native conformance suite needs a disposable database.** `SEQUELFLOW_NATIVE_PG_URL` must point
+  at an empty database whose name starts with `sequelflow_sandbox_`; the suite resets and drops it.
+  It refuses to run otherwise. This is a guard, not a limitation of the provider, but it means the
+  suite cannot be pointed at a shared database.
+- **Exact numeric capture is verified on native PostgreSQL 17.12 and PGlite.** The native-only
+  `int8[]`/`numeric[]` rounding defect was found and fixed in M17; the fix is exercised by the native
+  promotion and conformance suites. Other server versions still depend on the CI matrix.
+- **Plan coverage is verified against PGlite and partly against native PostgreSQL.** The native
+  integration suite proves the plan/apply path and refusal cases on 17.12; collation, `TimeZone`, and
+  regional driver shapes were not varied. The coverage check is designed to catch those differences,
+  so a different server may still surface a new mismatch.
+- **Commit-loss recovery is verified with a real TCP fault.** `test/native-fault.test.ts` drops the
+  connection after the server committed and after it did not, and delays reconciliation. Very old or
+  future xids and a server restart during reconciliation are not covered.
+- **A real VS Code host is exercised, but not every surface.** Activation, all commands, the workbench
+  panel and CSP, message validation, diagnostics, debounce/stale analysis, history paging/filters,
+  promotion status, export success/cancel/failure, agent crash/restart, and shutdown run in VS Code
+  1.96.4. The native save dialog, `SecretStorage` input prompts, window reload, and multi-root
+  workspaces are manual checks; the suite substitutes only the save-dialog destination under
+  `SEQUELFLOW_E2E=1`.
+- **The review history is verified on PGlite, the packaged agent, and a real VS Code host.**
+  `test/history.test.ts`, `test/agent-e2e.test.ts`, `npm run verify:vsix`, and the Extension Host suite
+  prove the journal, paging/cursor, filters, retention, corruption handling, export and the History
+  view. A page is computed by scanning the already-parsed journal in memory; the file is capped at
+  64 MiB, so a page never re-reads the file, but a filter that matches nothing still scans every
+  retained event. Diagnostics are per agent process and reset when it restarts. One agent process per
+  history file is assumed; concurrent tail repair or retention rewrite from two agents is not locked.
 - **Rejected and failed statements are journaled without their SQL text.** A `statement.rejected` or
   `statement.failed` event stores a truncated SHA-256 fingerprint, the SQL length, the stage, the code,
   and bounded reason codes. That is enough to correlate events and see why a statement did not run,
   but it is not the statement. Statements that did execute keep their text, as they did in Milestone 15.
-- **No Docker was available.** The Docker path is not implemented, not merely untested.
+- **No Docker daemon and no hosted CI runner were available.** The Docker provider is implemented and
+  its argument vector, consent, digest, limits and cleanup are unit-tested; real provisioning is
+  NOT TESTED here and runs in CI. The CI and release workflows are committed but have not executed on a
+  runner. The exact commands are in [MILESTONE-17.md](MILESTONE-17.md#14-residual-gaps).
 
 See [STATUS.md](STATUS.md) for the exact matrix, [MILESTONE-1.md](MILESTONE-1.md) for the hardening
 acceptance report, [MILESTONE-2.md](MILESTONE-2.md) for provider fidelity and conformance evidence, and
@@ -283,7 +288,9 @@ acceptance report, [MILESTONE-2.md](MILESTONE-2.md) for provider fidelity and co
 [MILESTONE-14.md](MILESTONE-14.md) for the durable promotion ledger and commit-status resolution, and
 [MILESTONE-15.md](MILESTONE-15.md) for the review history, its retention, and its export, and
 [MILESTONE-16.md](MILESTONE-16.md) for history paging, lifecycle events, the History view, and the
-read-only promotion-status surface.
+read-only promotion-status surface, and
+[MILESTONE-17.md](MILESTONE-17.md) for the real VS Code host, native PostgreSQL, lost `COMMIT`,
+Docker provider, CI/release, and performance evidence.
 
 ## Operational
 

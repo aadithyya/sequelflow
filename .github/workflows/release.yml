@@ -1,0 +1,66 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+env:
+  NODE_VERSION: '20'
+
+jobs:
+  release:
+    name: Build, verify and publish the VSIX
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      # The same gates as CI. A tag never bypasses a failed check.
+      - name: Typecheck, lint, format, unit test and build
+        run: npm run check
+
+      - name: Package the extension
+        run: npm run package
+
+      - name: Smoke-test the packaged agent
+        run: npm run verify:vsix
+
+      - name: Compute the artifact hash
+        id: artifact
+        run: |
+          FILE=$(ls *.vsix)
+          BYTES=$(wc -c < "$FILE" | tr -d ' ')
+          HASH=$(shasum -a 256 "$FILE" | awk '{print $1}')
+          echo "file=$FILE" >> "$GITHUB_OUTPUT"
+          echo "bytes=$BYTES" >> "$GITHUB_OUTPUT"
+          echo "sha256=$HASH" >> "$GITHUB_OUTPUT"
+          echo "$HASH  $FILE" > "$FILE.sha256"
+          {
+            echo '### Release artifact'
+            echo ''
+            echo "| file | bytes | sha256 |"
+            echo '| --- | --- | --- |'
+            echo "| \`$FILE\` | $BYTES | \`$HASH\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Publish the GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            *.vsix
+            *.vsix.sha256
+          fail_on_unmatched_files: true
+          generate_release_notes: true

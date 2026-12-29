@@ -12,6 +12,7 @@ export default [
       '*.vsix',
       'scripts/**',
       'test/.tmp/**',
+      '.vscode-test/**',
       'tmp-*.mts',
     ],
   },

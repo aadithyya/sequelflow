@@ -301,7 +301,53 @@ Initial pre-release.
 - **Non-fatal audit writes stay non-fatal.** All new events use the existing queue, size and retention
   path; a failed append increments diagnostics and returns a warning instead of failing the operation.
 
+### Added (Milestone 17)
+
+- **Real VS Code Extension Host suite.** `npm run test:vscode` bundles `test/vscode/run.ts` and runs it
+  in VS Code 1.96.4 with no mocked `vscode` module. It covers activation, all 12 commands, the workbench
+  panel and CSP, webview message validation, diagnostics, debounce/stale analysis, history
+  filters/paging/stale cursors, read-only promotion status, export success/cancel/failure/privacy,
+  agent crash/restart, and shutdown. Under `SEQUELFLOW_E2E=1`, activation returns a typed test API;
+  production activation is unchanged. Only the native save-dialog destination is substituted.
+- **Docker PostgreSQL sandbox provider.** Opt-in (`sequelflow.sandbox.provider = "docker"`, explicit
+  consent), digest-pinned image, non-privileged container with `--cap-drop ALL`,
+  `no-new-privileges`, read-only root, non-root user, isolated network, loopback-only random port, and
+  CPU/memory/swap/PID/storage limits. Credentials pass through a mode-0600 temporary env file; the
+  container, volume, network and credential directory are removed on close and on failure. Docker
+  failures fail closed and are never replaced by PGlite.
+- **`hello.features.dockerSandbox`** and descriptor kinds `docker-postgres` / isolation
+  `docker-container`.
+- **CI matrix.** Native conformance, native integration and ambiguous-`COMMIT` faults on PostgreSQL
+  14–18; a real Docker provisioning job that then asserts no labelled resource remains; the Extension
+  Host suite under `xvfb`; a split production/development audit; a weekly schedule; artifact byte and
+  SHA-256 reporting.
+- **Release workflow.** A `v*` tag runs the same gates, packages, verifies, hashes and publishes the
+  VSIX with its `.sha256` file.
+- **`npm run bench`.** A performance gate with pre-declared budgets for analysis throughput, durable
+  history append, history paging, journal size, ledger append and ledger read.
+
+### Changed (Milestone 17)
+
+- **Diagnostics carry policy codes** and surface warning-severity reasons. An unbounded `DELETE` now
+  appears in the Problems panel instead of looking as clean as a `SELECT`.
+- **`history.list` failures keep their code across IPC.** An invalid cursor reaches the UI as
+  `HISTORY_CURSOR_INVALID` instead of `AGENT_FAILURE`.
+- **Native exact arrays.** The `pg` driver's rounding of `int8[]`/`numeric[]` elements past 2^53 is
+  repaired by a native-only type parser; the native suites fail without it.
+- **Native conformance is repeatable.** The suite resets and drops its own disposable
+  `sequelflow_sandbox_*` database.
+- **Settings:** `sequelflow.sandbox.provider`, `sequelflow.sandbox.docker.consent`,
+  `sequelflow.sandbox.docker.image`, `.cpus`, `.memoryMb`, `.pids`, `.dataVolumeMb`.
+
+### Fixed (Milestone 17)
+
+- A Docker image tag can no longer be used in place of a digest.
+- A Docker sandbox cannot provision before consent is explicitly granted.
+- A failed Docker provision removes its container, network and credential file.
+
 ### Known limitations
 
-See [docs/LIMITATIONS.md](docs/LIMITATIONS.md). Notable: no Docker sandbox, no schema promotion, no
-`MERGE`/CTE promotion, and no verified run inside a VS Code host yet.
+See [docs/LIMITATIONS.md](docs/LIMITATIONS.md). Notable: no schema promotion, no `MERGE`/CTE
+promotion, one agent per history file, Docker is not a hard security boundary, and neither real Docker
+provisioning nor the GitHub Actions workflows were executed in this environment. The extension itself
+was run in a real VS Code host and against native PostgreSQL 17.12.

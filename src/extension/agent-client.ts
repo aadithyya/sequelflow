@@ -41,6 +41,16 @@ export interface AgentClientOptions {
   readonly historyPath?: string;
   readonly historyRetentionDays?: number;
   readonly historyStoreImages?: boolean;
+  /** Sandbox engine. Docker is used only when selected and consented to. */
+  readonly sandboxProvider?: 'pglite' | 'docker';
+  readonly dockerConsent?: boolean;
+  readonly dockerImage?: string;
+  readonly dockerLimits?: {
+    readonly cpus?: number;
+    readonly memoryMb?: number;
+    readonly pids?: number;
+    readonly dataVolumeMb?: number;
+  };
   readonly onExit?: (message: string) => void;
 }
 
@@ -69,6 +79,11 @@ export class AgentClient {
 
   constructor(private readonly options: AgentClientOptions) {}
 
+  /** Process id of the running agent, for diagnostics and host-level tests. */
+  get pid(): number | undefined {
+    return this.child?.pid;
+  }
+
   async start(): Promise<void> {
     if (this.disposed) throw new AgentClientError('AGENT_DISPOSED', 'The agent is shut down.');
     if (this.child) return;
@@ -87,6 +102,29 @@ export class AgentClient {
             : {}),
           ...(this.options.historyStoreImages !== undefined
             ? { SEQUELFLOW_HISTORY_STORE_IMAGES: this.options.historyStoreImages ? '1' : '0' }
+            : {}),
+          ...(this.options.sandboxProvider
+            ? { SEQUELFLOW_SANDBOX_PROVIDER: this.options.sandboxProvider }
+            : {}),
+          // Consent is only ever forwarded as an explicit boolean. A missing
+          // setting must keep the Docker provider fail-closed.
+          ...(this.options.dockerConsent !== undefined
+            ? { SEQUELFLOW_DOCKER_CONSENT: this.options.dockerConsent ? '1' : '0' }
+            : {}),
+          ...(this.options.dockerImage
+            ? { SEQUELFLOW_DOCKER_IMAGE: this.options.dockerImage }
+            : {}),
+          ...(this.options.dockerLimits?.cpus !== undefined
+            ? { SEQUELFLOW_DOCKER_CPUS: String(this.options.dockerLimits.cpus) }
+            : {}),
+          ...(this.options.dockerLimits?.memoryMb !== undefined
+            ? { SEQUELFLOW_DOCKER_MEMORY_MB: String(this.options.dockerLimits.memoryMb) }
+            : {}),
+          ...(this.options.dockerLimits?.pids !== undefined
+            ? { SEQUELFLOW_DOCKER_PIDS: String(this.options.dockerLimits.pids) }
+            : {}),
+          ...(this.options.dockerLimits?.dataVolumeMb !== undefined
+            ? { SEQUELFLOW_DOCKER_DATA_MB: String(this.options.dockerLimits.dataVolumeMb) }
             : {}),
         },
         stdio: ['pipe', 'pipe', 'pipe'],

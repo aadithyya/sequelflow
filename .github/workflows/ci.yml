@@ -4,12 +4,20 @@ on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    # Weekly, so a new advisory or a moved upstream image is noticed without a
+    # commit. Native PostgreSQL and Docker both run on every schedule.
+    - cron: '17 4 * * 1'
 
 permissions:
   contents: read
 
+env:
+  NODE_VERSION: '20'
+
 jobs:
   verify:
+    name: Verify, test and package
     runs-on: ubuntu-latest
     steps:
       - name: Check out
@@ -18,13 +26,13 @@ jobs:
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: ${{ env.NODE_VERSION }}
           cache: npm
 
       - name: Install dependencies
         run: npm ci
 
-      - name: Typecheck, lint, format, test, and build
+      - name: Typecheck, lint, format, unit test and build
         run: npm run check
 
       - name: Package the extension
@@ -33,19 +41,33 @@ jobs:
       - name: Smoke-test the packaged agent
         run: npm run verify:vsix
 
-      - name: Upload VSIX
+      - name: Record the artifact hash
+        run: |
+          ls -l *.vsix
+          shasum -a 256 *.vsix | tee sequelflow.vsix.sha256
+          test "$(wc -l < sequelflow.vsix.sha256)" = "1"
+
+      - name: Upload VSIX and its hash
         uses: actions/upload-artifact@v4
         with:
           name: sequelflow-vsix
-          path: '*.vsix'
+          path: |
+            *.vsix
+            sequelflow.vsix.sha256
           if-no-files-found: error
 
   native-conformance:
-    name: Native PostgreSQL conformance
+    name: Native PostgreSQL ${{ matrix.postgres }}
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # The supported and tested server range. Each run resets and drops its
+        # own disposable database; no shared database is ever used.
+        postgres: ['14', '15', '16', '17', '18']
     services:
       postgres:
-        image: postgres:16
+        image: postgres:${{ matrix.postgres }}
         env:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: postgres
@@ -56,7 +78,7 @@ jobs:
           --health-cmd "pg_isready -U postgres"
           --health-interval 5s
           --health-timeout 5s
-          --health-retries 20
+          --health-retries 30
     steps:
       - name: Check out
         uses: actions/checkout@v4
@@ -64,7 +86,7 @@ jobs:
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: ${{ env.NODE_VERSION }}
           cache: npm
 
       - name: Install dependencies
@@ -86,8 +108,99 @@ jobs:
             -c "DROP DATABASE IF EXISTS sequelflow_sandbox_conformance WITH (FORCE)" \
             -c "CREATE DATABASE sequelflow_sandbox_conformance"
 
-      - name: Run provider conformance against native PostgreSQL
+      - name: Run conformance, native integration and ambiguous-commit faults
         env:
           SEQUELFLOW_NATIVE_PG_URL: postgresql://postgres:postgres@127.0.0.1:5432/sequelflow_sandbox_conformance
           SEQUELFLOW_REQUIRE_NATIVE: '1'
         run: npm run test:native
+
+  docker-sandbox:
+    name: Docker sandbox provider
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Show the Docker server
+        run: docker version && docker info --format '{{.ServerVersion}}'
+
+      - name: Provision, query and destroy a real Docker sandbox
+        env:
+          SEQUELFLOW_REQUIRE_DOCKER: '1'
+        run: npm run test:docker
+
+      - name: Prove no labelled container or network was left behind
+        run: |
+          test -z "$(docker ps -aq --filter label=sequelflow.sandbox=true)"
+          test -z "$(docker network ls -q --filter label=sequelflow.sandbox=true)"
+
+  vscode-extension-host:
+    name: VS Code Extension Host
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Install the display and GUI libraries the host needs
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb libasound2t64 libgtk-3-0 libnss3 libxss1
+
+      - name: Build the extension
+        run: npm run build
+
+      - name: Run the real Extension Host suite
+        run: xvfb-run --auto-servernum npm run test:vscode
+
+      - name: Upload the host log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vscode-host-log
+          path: test/.tmp/vscode-run.log
+          if-no-files-found: ignore
+
+  audit:
+    name: Dependency audit (production blocking, dev reported)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Production audit must be clean
+        run: npm audit --omit=dev --audit-level=low
+
+      - name: Report development-only advisories
+        run: |
+          echo '### Development-only audit' >> "$GITHUB_STEP_SUMMARY"
+          echo 'These packages ship no code in the VSIX. The production audit above is the blocking gate.' >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          npm audit --audit-level=low 2>&1 | tee -a "$GITHUB_STEP_SUMMARY" || true
+          echo '```' >> "$GITHUB_STEP_SUMMARY"

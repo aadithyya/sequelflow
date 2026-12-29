@@ -125,6 +125,64 @@
           "type": "boolean",
           "default": false,
           "description": "Record captured before/after row values in the review history. Off by default; statement text and counts are always recorded. Large change sets are omitted with a reason. Applies when the agent next starts."
+        },
+        "sequelflow.sandbox.provider": {
+          "type": "string",
+          "enum": [
+            "pglite",
+            "docker"
+          ],
+          "enumDescriptions": [
+            "Embedded PGlite in a worker thread. No external service is required.",
+            "A real PostgreSQL container. Requires the Docker daemon and explicit consent; a failure is never replaced by PGlite."
+          ],
+          "default": "pglite",
+          "scope": "window",
+          "description": "Sandbox engine used for review. Applies when the agent next starts."
+        },
+        "sequelflow.sandbox.docker.consent": {
+          "type": "boolean",
+          "default": false,
+          "scope": "window",
+          "description": "Explicitly allow SequelFlow to create and remove Docker containers, networks and volumes for sandboxes. Off by default; the Docker provider refuses to provision without it."
+        },
+        "sequelflow.sandbox.docker.image": {
+          "type": "string",
+          "default": "",
+          "scope": "window",
+          "description": "Optional PostgreSQL image pinned by sha256 digest. Leave empty to use the pinned default. A mutable tag is rejected."
+        },
+        "sequelflow.sandbox.docker.cpus": {
+          "type": "number",
+          "default": 1,
+          "minimum": 0.1,
+          "maximum": 8,
+          "scope": "window",
+          "description": "CPU cores granted to a Docker sandbox container."
+        },
+        "sequelflow.sandbox.docker.memoryMb": {
+          "type": "number",
+          "default": 768,
+          "minimum": 128,
+          "maximum": 8192,
+          "scope": "window",
+          "description": "Memory ceiling in MiB for a Docker sandbox container. Swap is capped at the same value."
+        },
+        "sequelflow.sandbox.docker.pids": {
+          "type": "number",
+          "default": 128,
+          "minimum": 32,
+          "maximum": 1024,
+          "scope": "window",
+          "description": "Maximum processes inside a Docker sandbox container."
+        },
+        "sequelflow.sandbox.docker.dataVolumeMb": {
+          "type": "number",
+          "default": 1024,
+          "minimum": 128,
+          "maximum": 8192,
+          "scope": "window",
+          "description": "Size in MiB of the disposable PostgreSQL data volume. It is destroyed with the container."
         }
       }
     },
@@ -158,12 +216,15 @@
     "format": "prettier --write .",
     "format:check": "prettier --check .",
     "test": "vitest run",
-    "test:native": "vitest run test/provider-conformance.test.ts",
+    "test:native": "vitest run test/provider-conformance.test.ts test/native-integration.test.ts test/native-fault.test.ts",
+    "test:vscode": "node scripts/test-vscode.mjs",
     "test:watch": "vitest",
     "check": "npm run typecheck && npm run lint && npm run format:check && npm run test && npm run build",
     "package": "npm run build:prod && vsce package",
     "verify:vsix": "node scripts/verify-vsix.mjs",
-    "audit": "npm audit --omit=dev"
+    "audit": "npm audit --omit=dev",
+    "bench": "node scripts/bench.mjs",
+    "test:docker": "vitest run test/docker-provider.test.ts test/docker-integration.test.ts"
   },
   "dependencies": {
     "@electric-sql/pglite": "^0.6.1",
@@ -174,15 +235,18 @@
   },
   "devDependencies": {
     "@electric-sql/pglite-socket": "^0.3.1",
+    "@types/mocha": "^10.0.10",
     "@types/node": "^24.10.0",
     "@types/pg": "^8.15.6",
     "@types/vscode": "^1.90.0",
     "@typescript-eslint/eslint-plugin": "^8.46.0",
     "@typescript-eslint/parser": "^8.46.0",
+    "@vscode/test-electron": "^3.1.0",
     "@vscode/vsce": "^3.6.2",
     "esbuild": "^0.25.10",
     "eslint": "^9.38.0",
     "fast-check": "^4.3.0",
+    "mocha": "^12.0.3",
     "prettier": "^3.6.2",
     "typescript": "^5.9.3",
     "vitest": "^3.2.4"
