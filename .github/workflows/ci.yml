@@ -168,7 +168,10 @@ jobs:
         run: npm run build
 
       - name: Run the real Extension Host suite
-        run: xvfb-run --auto-servernum npm run test:vscode
+        run: |
+          mkdir -p test/.tmp
+          set -o pipefail
+          xvfb-run --auto-servernum npm run test:vscode 2>&1 | tee test/.tmp/vscode-run.log
 
       - name: Upload the host log on failure
         if: failure()

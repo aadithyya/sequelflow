@@ -492,6 +492,19 @@ async function checkExport(api: SequelFlowTestApi): Promise<void> {
     20_000,
     'the exported history file',
   );
+  // Wait for the success status message as well as the file: the host posts it
+  // asynchronously after writing, and a late message must not race into the
+  // cancellation assertion below.
+  await waitFor(
+    () =>
+      api
+        .hostMessages()
+        .some((message) => message.type === 'status' && /Exported \d+ review/.test(message.message))
+        ? true
+        : undefined,
+    20_000,
+    'the export success status message',
+  );
   assert.ok(api.exportDialogDefaults().length > defaultsBefore);
   assert.match(
     api.exportDialogDefaults().at(-1) ?? '',

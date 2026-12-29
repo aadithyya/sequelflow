@@ -349,6 +349,8 @@ Initial pre-release.
   size-limited tmpfs mounts for PGDATA instead of an unsupported local-volume `size` option.
 - The ambiguous-`COMMIT` native fault test passes the parsed connection password to the source
   connection, so it works under SCRAM authentication in CI as well as local trust auth.
+- Debounced analysis analyzes the document carried by the edit event instead of re-reading the active
+  editor, so an edit is not dropped if focus moves while the timer is pending.
 
 ### Known limitations
 

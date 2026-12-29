@@ -103,7 +103,7 @@ describe.skipIf(!required)('Docker PostgreSQL sandbox (real daemon)', () => {
       // A real write runs with change capture, exactly as the extension does.
       const write = await session.execute({
         contextId: 'ctx_docker_integration',
-        sql: 'UPDATE public.accounts SET balance = balance + 1 WHERE id = 1',
+        sql: "UPDATE app.users SET name = 'Docker Updated' WHERE id = 1",
         statementType: 'UpdateStmt',
         readOnly: false,
         schemaMutation: false,

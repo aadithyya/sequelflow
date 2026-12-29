@@ -226,13 +226,10 @@ export class SequelFlowController implements vscode.Disposable {
       .getConfiguration('sequelflow')
       .get<number>('analysis.debounceMs', 350);
     this.analysisTimer = setTimeout(() => {
-      const editor = vscode.window.activeTextEditor;
-      // Compare by URI, not object identity: the API may hand back a distinct
-      // TextDocument wrapper for the same open document, and the analysis of the
-      // document being edited must not be suppressed by that.
-      if (editor?.document.uri.toString() === document.uri.toString()) {
-        void this.analyzeDocument(editor);
-      }
+      // Analyze the document carried by the edit event. Reading the active
+      // editor here would drop the edit if focus moved (for example to the
+      // workbench webview) while the debounce timer was pending.
+      void this.analyzeDocument(document);
     }, debounce);
   }
 
@@ -249,9 +246,9 @@ export class SequelFlowController implements vscode.Disposable {
     await this.analyzeDocument(editor);
   }
 
-  async analyzeDocument(editor: vscode.TextEditor): Promise<void> {
-    if (editor.document.languageId !== 'sql') return;
-    const document = editor.document;
+  async analyzeDocument(target: vscode.TextEditor | vscode.TextDocument): Promise<void> {
+    const document = 'document' in target ? target.document : target;
+    if (document.languageId !== 'sql') return;
     const version = document.version;
     const analysis = await analyzeSql(this.parser, document.getText());
     if (document.version !== version) return;
