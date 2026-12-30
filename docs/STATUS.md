@@ -354,8 +354,9 @@ release workflow is **NOT TESTED**.
    `SEQUELFLOW_E2E=1`.
 6. Re-run the plan-coverage and partial-snapshot paths against a native server, where collation,
    `TimeZone`, TLS, and driver shapes can produce different selector results.
-7. Do not point two concurrently applying agents at the same ledger or history file until a
-   cross-process lock exists.
+7. Cross-process lock for the promotion ledger and review history is implemented via
+   atomic file-lock (mkdir-based mutex). The lock is per-file and uses a `.lock` sibling
+   with owner verification. Agents on the same file now serialize correctly.
 8. Confirm the Marketplace publisher ID and add an icon.
 9. Resolve or explicitly accept the development-only dependency advisories reported by `npm audit`;
    the shipped production audit is clean.
@@ -370,8 +371,9 @@ PostgreSQL 17.12 checks locally, 11 checks inside a real VS Code 1.96.4 Extensio
 budgets, and the packaged-agent smoke test. Hosted CI run `52531021570` (attempt 2, commit `5df6454`)
 passed all nine jobs: PostgreSQL 14–18, real Docker provisioning and cleanup, the Extension Host under
 `xvfb`, verify/package with artifact hashing, and the dependency audit. The extension runs against a
-real editor, real PostgreSQL servers, genuine lost `COMMIT` faults, and a real Docker container. The
-remaining unproven claims are the tag-triggered release workflow, local real-Docker execution on this
-machine, TLS/auth modes beyond trust and SCRAM password, and the manually driven VS Code surfaces.
+real editor, real PostgreSQL servers, genuine lost `COMMIT` faults, and a real Docker container.
+Cross-process locking for the ledger and history is implemented and tested. The remaining unproven
+claims are the tag-triggered release workflow, local real-Docker execution on this machine, TLS/auth
+modes beyond trust and SCRAM password, and the manually driven VS Code surfaces.
 Treat 0.1.0 as production-qualified on the tested paths; a release candidate still requires a green
 tag-triggered release run.

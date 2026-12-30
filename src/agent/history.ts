@@ -1,6 +1,7 @@
 import { mkdir, open, readFile, rename, stat, truncate } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { newId, sha256, type JsonSafe } from '../core/util/json';
+import { FileLock } from '../core/util/file-lock';
 
 /**
  * The review history is an append-only audit journal of what SequelFlow
@@ -188,8 +189,11 @@ export class HistoryLog {
   private prunedEvents = 0;
   private lastError: string | undefined;
 
+  private readonly lock: FileLock;
+
   constructor(options: HistoryLogOptions) {
     this.path = options.path;
+    this.lock = new FileLock(this.path);
     this.retentionDays = Math.max(0, Math.floor(options.retentionDays ?? 90));
     this.storeImages = options.storeImages ?? false;
     this.maxBytes = options.maxBytes ?? DEFAULT_MAX_BYTES;
@@ -227,35 +231,37 @@ export class HistoryLog {
     }
 
     const operation = this.queue.then(async () => {
-      await this.ensureLoaded();
-      if (this.bytes + bytes > this.maxBytes) {
-        // Retention is the primary bound; this is a size backstop so a busy
-        // reviewer cannot fill the disk. Oldest events go first.
-        const target = Math.floor(this.maxBytes * 0.75);
-        const keep: string[] = [];
-        let keptBytes = 0;
-        for (const existing of [...this.events].reverse()) {
-          const existingBytes = Buffer.byteLength(`${JSON.stringify(existing)}\n`, 'utf8');
-          if (keptBytes + existingBytes > target) break;
-          keep.unshift(`${JSON.stringify(existing)}\n`);
-          keptBytes += existingBytes;
+      await this.lock.withLock(async () => {
+        await this.ensureLoaded();
+        if (this.bytes + bytes > this.maxBytes) {
+          // Retention is the primary bound; this is a size backstop so a busy
+          // reviewer cannot fill the disk. Oldest events go first.
+          const target = Math.floor(this.maxBytes * 0.75);
+          const keep: string[] = [];
+          let keptBytes = 0;
+          for (const existing of [...this.events].reverse()) {
+            const existingBytes = Buffer.byteLength(`${JSON.stringify(existing)}\n`, 'utf8');
+            if (keptBytes + existingBytes > target) break;
+            keep.unshift(`${JSON.stringify(existing)}\n`);
+            keptBytes += existingBytes;
+          }
+          const removed = this.events.length - keep.length;
+          await this.rewrite(keep, keptBytes);
+          this.events = [...this.events].slice(removed);
+          this.ordered = undefined;
+          this.prunedEvents += removed;
         }
-        const removed = this.events.length - keep.length;
-        await this.rewrite(keep, keptBytes);
-        this.events = [...this.events].slice(removed);
+        const handle = await open(this.path, 'a', 0o600);
+        try {
+          await handle.writeFile(line, 'utf8');
+          await handle.sync();
+        } finally {
+          await handle.close();
+        }
+        this.bytes += bytes;
+        this.events.push(stamped);
         this.ordered = undefined;
-        this.prunedEvents += removed;
-      }
-      const handle = await open(this.path, 'a', 0o600);
-      try {
-        await handle.writeFile(line, 'utf8');
-        await handle.sync();
-      } finally {
-        await handle.close();
-      }
-      this.bytes += bytes;
-      this.events.push(stamped);
-      this.ordered = undefined;
+      });
     });
 
     try {
@@ -278,28 +284,30 @@ export class HistoryLog {
   async export(
     options: { readonly limit?: number; readonly maxBytes?: number } = {},
   ): Promise<HistoryExport> {
-    await this.queue;
-    await this.ensureLoaded();
-    const limit = Math.max(1, Math.min(options.limit ?? 20_000, 50_000));
-    const budget = options.maxBytes ?? DEFAULT_EXPORT_BYTES;
-    const events: HistoryEvent[] = [];
-    let bytes = 0;
-    for (const event of this.events) {
-      if (events.length >= limit) break;
-      const size = Buffer.byteLength(JSON.stringify(event), 'utf8');
-      if (events.length > 0 && bytes + size > budget) break;
-      events.push(event);
-      bytes += size;
-    }
-    return {
-      exportedAt: this.now().toISOString(),
-      retentionDays: this.retentionDays,
-      storeImages: this.storeImages,
-      totalEvents: this.events.length,
-      events,
-      truncated: events.length < this.events.length,
-      diagnostics: this.diagnostics(),
-    };
+    return this.lock.withLock(async () => {
+      await this.queue;
+      await this.ensureLoaded();
+      const limit = Math.max(1, Math.min(options.limit ?? 20_000, 50_000));
+      const budget = options.maxBytes ?? DEFAULT_EXPORT_BYTES;
+      const events: HistoryEvent[] = [];
+      let bytes = 0;
+      for (const event of this.events) {
+        if (events.length >= limit) break;
+        const size = Buffer.byteLength(JSON.stringify(event), 'utf8');
+        if (events.length > 0 && bytes + size > budget) break;
+        events.push(event);
+        bytes += size;
+      }
+      return {
+        exportedAt: this.now().toISOString(),
+        retentionDays: this.retentionDays,
+        storeImages: this.storeImages,
+        totalEvents: this.events.length,
+        events,
+        truncated: events.length < this.events.length,
+        diagnostics: this.diagnostics(),
+      };
+    });
   }
 
   diagnostics(): HistoryDiagnostics {
@@ -326,89 +334,91 @@ export class HistoryLog {
    * re-reads or re-parses the file.
    */
   async list(query: HistoryPageQuery = {}): Promise<HistoryPage> {
-    const limit = Math.max(
-      1,
-      Math.min(Math.floor(query.limit ?? DEFAULT_PAGE_SIZE), MAX_PAGE_SIZE),
-    );
-    if (query.from && query.to && query.from > query.to) {
-      throw new HistoryQueryError(
-        'HISTORY_FILTER_INVALID',
-        'The start of the date range is after its end.',
+    return this.lock.withLock(async () => {
+      const limit = Math.max(
+        1,
+        Math.min(Math.floor(query.limit ?? DEFAULT_PAGE_SIZE), MAX_PAGE_SIZE),
       );
-    }
-    const anchor = query.cursor === undefined ? undefined : decodeCursor(query.cursor);
-    await this.queue;
-    try {
-      await this.ensureLoaded();
-    } catch {
-      // An unreadable journal must not crash the webview: report the problem and
-      // let the audit write path keep counting failures. There is nothing to show.
-      this.lastError = 'read-failed';
+      if (query.from && query.to && query.from > query.to) {
+        throw new HistoryQueryError(
+          'HISTORY_FILTER_INVALID',
+          'The start of the date range is after its end.',
+        );
+      }
+      const anchor = query.cursor === undefined ? undefined : decodeCursor(query.cursor);
+      await this.queue;
+      try {
+        await this.ensureLoaded();
+      } catch {
+        // An unreadable journal must not crash the webview: report the problem and
+        // let the audit write path keep counting failures. There is nothing to show.
+        this.lastError = 'read-failed';
+        return {
+          events: [],
+          hasMore: false,
+          staleCursor: false,
+          totalEvents: 0,
+          scanned: 0,
+          retentionDays: this.retentionDays,
+          storeImages: this.storeImages,
+          diagnostics: this.diagnostics(),
+        };
+      }
+
+      const kinds = query.kinds && query.kinds.length > 0 ? new Set(query.kinds) : undefined;
+      const from = query.from;
+      const to = query.to;
+      const contextId = query.contextId;
+      const planId = query.planId;
+
+      const events: HistoryEvent[] = [];
+      let hasMore = false;
+      let scanned = 0;
+      const ordered = this.sorted();
+      for (let index = ordered.length - 1; index >= 0; index -= 1) {
+        const event = ordered[index];
+        if (!event) continue;
+        scanned += 1;
+        if (kinds && !kinds.has(event.kind)) continue;
+        // Event timestamps are ISO-8601 UTC, so a calendar-day comparison is a
+        // string comparison. A line with a malformed timestamp stays visible
+        // only when no date filter is applied.
+        if (from || to) {
+          const day = event.at.slice(0, 10);
+          if (from && day < from) continue;
+          if (to && day > to) continue;
+        }
+        if (contextId && event.sandboxId !== contextId && event.contextId !== contextId) continue;
+        if (planId && event.planId !== planId) continue;
+        if (anchor && !isOlderThan(event, anchor)) continue;
+        if (events.length >= limit) {
+          hasMore = true;
+          break;
+        }
+        events.push(event);
+      }
+
+      const last = events[events.length - 1];
+      const staleCursor =
+        anchor !== undefined &&
+        events.length === 0 &&
+        !this.events.some((event) => event.id === anchor.id);
+      const oldest = ordered[0];
+      const newest = ordered[ordered.length - 1];
       return {
-        events: [],
-        hasMore: false,
-        staleCursor: false,
-        totalEvents: 0,
-        scanned: 0,
+        events,
+        hasMore,
+        ...(hasMore && last ? { nextCursor: encodeCursor(last) } : {}),
+        staleCursor,
+        totalEvents: this.events.length,
+        scanned,
         retentionDays: this.retentionDays,
         storeImages: this.storeImages,
+        ...(oldest ? { oldestEventAt: oldest.at } : {}),
+        ...(newest ? { newestEventAt: newest.at } : {}),
         diagnostics: this.diagnostics(),
       };
-    }
-
-    const kinds = query.kinds && query.kinds.length > 0 ? new Set(query.kinds) : undefined;
-    const from = query.from;
-    const to = query.to;
-    const contextId = query.contextId;
-    const planId = query.planId;
-
-    const events: HistoryEvent[] = [];
-    let hasMore = false;
-    let scanned = 0;
-    const ordered = this.sorted();
-    for (let index = ordered.length - 1; index >= 0; index -= 1) {
-      const event = ordered[index];
-      if (!event) continue;
-      scanned += 1;
-      if (kinds && !kinds.has(event.kind)) continue;
-      // Event timestamps are ISO-8601 UTC, so a calendar-day comparison is a
-      // string comparison. A line with a malformed timestamp stays visible
-      // only when no date filter is applied.
-      if (from || to) {
-        const day = event.at.slice(0, 10);
-        if (from && day < from) continue;
-        if (to && day > to) continue;
-      }
-      if (contextId && event.sandboxId !== contextId && event.contextId !== contextId) continue;
-      if (planId && event.planId !== planId) continue;
-      if (anchor && !isOlderThan(event, anchor)) continue;
-      if (events.length >= limit) {
-        hasMore = true;
-        break;
-      }
-      events.push(event);
-    }
-
-    const last = events[events.length - 1];
-    const staleCursor =
-      anchor !== undefined &&
-      events.length === 0 &&
-      !this.events.some((event) => event.id === anchor.id);
-    const oldest = ordered[0];
-    const newest = ordered[ordered.length - 1];
-    return {
-      events,
-      hasMore,
-      ...(hasMore && last ? { nextCursor: encodeCursor(last) } : {}),
-      staleCursor,
-      totalEvents: this.events.length,
-      scanned,
-      retentionDays: this.retentionDays,
-      storeImages: this.storeImages,
-      ...(oldest ? { oldestEventAt: oldest.at } : {}),
-      ...(newest ? { newestEventAt: newest.at } : {}),
-      diagnostics: this.diagnostics(),
-    };
+    });
   }
 
   private async ensureLoaded(): Promise<void> {

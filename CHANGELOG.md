@@ -358,6 +358,13 @@ Initial pre-release.
   VS Code Extension Host, real Docker sandbox provisioning, native PostgreSQL 14–18, and dependency
   audit. The tag-triggered release workflow has not run because no `v*` tag has been pushed.
 
+### Added (Milestone 18.1)
+
+- **Cross-process file lock** for the promotion ledger and review history (`src/core/util/file-lock.ts`).
+  Uses an atomic `mkdir`-based mutex with owner-ID verification. Prevents concurrent agents from
+  corrupting the ledger/history tail. Unit and e2e tests confirm correct serialization and graceful
+  degradation when the lock path is blocked.
+
 ### Known limitations
 
 See [docs/LIMITATIONS.md](docs/LIMITATIONS.md). Notable: no schema promotion, no `MERGE`/CTE

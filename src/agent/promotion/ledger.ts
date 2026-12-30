@@ -3,6 +3,7 @@ import { dirname, join } from 'node:path';
 import { homedir } from 'node:os';
 import type { SqlExecutor } from '../postgres/executor';
 import type { PromotionSummary } from './types';
+import { FileLock } from '../../core/util/file-lock';
 
 /**
  * The durable record of promotion attempts. It deliberately lives outside the
@@ -86,6 +87,7 @@ const MAX_LINE_BYTES = 16 * 1024;
 export class FilePromotionLedger {
   private readonly path: string;
   private readonly maxBytes: number;
+  private readonly lock: FileLock;
   private readonly entries = new Map<string, PromotionLedgerEntry>();
   private bytes = 0;
   private loaded = false;
@@ -94,6 +96,7 @@ export class FilePromotionLedger {
   constructor(options: FilePromotionLedgerOptions) {
     this.path = options.path;
     this.maxBytes = options.maxBytes ?? DEFAULT_MAX_BYTES;
+    this.lock = new FileLock(this.path);
   }
 
   async get(planId: string): Promise<PromotionLedgerEntry | undefined> {
@@ -211,16 +214,20 @@ export class FilePromotionLedger {
   private async read(): Promise<void> {
     await this.queue;
     if (this.loaded) return;
-    await this.load();
+    await this.lock.withLock(async () => {
+      await this.load();
+    });
   }
 
   private async mutate(update: () => PromotionLedgerEntry): Promise<PromotionLedgerEntry> {
     const operation = this.queue.then(async () => {
-      if (!this.loaded) await this.load();
-      const next = update();
-      await this.append(next);
-      this.entries.set(next.planId, next);
-      return next;
+      return this.lock.withLock(async () => {
+        if (!this.loaded) await this.load();
+        const next = update();
+        await this.append(next);
+        this.entries.set(next.planId, next);
+        return next;
+      });
     });
     // Keep the chain alive after a failure so one bad attempt does not poison
     // every later ledger operation.
